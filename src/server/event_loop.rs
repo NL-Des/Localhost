@@ -12,7 +12,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 
 use super::connection::{Connection, Progress};
-use crate::config::Route;
+use crate::config::ServerConfig;
 use crate::net::{self, epoll, epoll::Epoll, epoll::Event, socket};
 
 /// Nombre max d'événements traités par `epoll_wait`.
@@ -20,10 +20,12 @@ const MAX_EVENTS: usize = 1024;
 /// `epoll_wait` se réveille au moins une fois par seconde (balayage des timeouts, étape 8).
 const WAIT_TIMEOUT_MS: i32 = 1000;
 
-/// Un socket d'écoute. Étape 4 : y rattacher les `ServerConfig` (virtual hosts).
+/// Un socket d'écoute par couple `host:port`, et les serveurs qui y sont
+/// rattachés (virtual hosts, choisis ensuite par l'en-tête `Host`).
 struct Listener {
     fd: OwnedFd,
     addr: SocketAddrV4,
+    servers: Rc<Vec<Rc<ServerConfig>>>,
 }
 
 pub struct EventLoop {
@@ -32,18 +34,17 @@ pub struct EventLoop {
     connections: HashMap<RawFd, Connection>,
     /// fd d'un pipe CGI -> fd du client propriétaire (rempli à l'étape 7).
     cgi_pipes: HashMap<RawFd, RawFd>,
-    /// Route unique provisoire (étape 4 : serveurs rattachés à chaque listener).
-    route: Rc<Route>,
 }
 
 impl EventLoop {
-    /// Ouvre un listener par adresse. Un `bind` qui échoue (port occupé…) est
-    /// signalé puis ignoré ; on n'abandonne que s'il ne reste aucun listener.
-    pub fn new(addrs: &[SocketAddrV4], route: Route) -> io::Result<Self> {
+    /// Ouvre un listener par couple `host:port`. Un `bind` qui échoue (port
+    /// occupé…) est signalé puis ignoré : les autres serveurs continuent (audit
+    /// Q31). On n'abandonne que s'il ne reste aucun listener.
+    pub fn new(servers: Vec<ServerConfig>) -> io::Result<Self> {
         let epoll = Epoll::new(MAX_EVENTS)?;
         let mut listeners = HashMap::new();
 
-        for &addr in addrs {
+        for (addr, servers) in group_by_address(servers) {
             let fd = match socket::listen_tcp(addr) {
                 Ok(fd) => fd,
                 Err(e) => {
@@ -52,8 +53,15 @@ impl EventLoop {
                 }
             };
             epoll.add(fd.as_raw_fd(), epoll::READ)?;
-            println!("En écoute sur http://{addr}/");
-            listeners.insert(fd.as_raw_fd(), Listener { fd, addr });
+            println!("En écoute sur http://{addr}/ ({})", describe(&servers));
+            listeners.insert(
+                fd.as_raw_fd(),
+                Listener {
+                    fd,
+                    addr,
+                    servers: Rc::new(servers),
+                },
+            );
         }
 
         if listeners.is_empty() {
@@ -64,7 +72,6 @@ impl EventLoop {
             listeners,
             connections: HashMap::new(),
             cgi_pipes: HashMap::new(),
-            route: Rc::new(route),
         })
     }
 
@@ -127,7 +134,7 @@ impl EventLoop {
             }
         };
 
-        let mut conn = Connection::new(fd, peer, Rc::clone(&self.route));
+        let mut conn = Connection::new(fd, peer, Rc::clone(&listener.servers));
         let raw = conn.raw_fd();
         let interest = conn.interest();
         if let Err(e) = self.epoll.add(raw, interest) {
@@ -169,4 +176,35 @@ impl EventLoop {
         self.cgi_pipes.retain(|_, owner| *owner != fd);
         drop(conn); // close(fd)
     }
+}
+
+/// Regroupe les serveurs par `host:port`, dans l'ordre de déclaration : pour
+/// chaque adresse, le premier serveur est celui par défaut.
+fn group_by_address(servers: Vec<ServerConfig>) -> Vec<(SocketAddrV4, Vec<Rc<ServerConfig>>)> {
+    let mut groups: Vec<(SocketAddrV4, Vec<Rc<ServerConfig>>)> = Vec::new();
+    for server in servers.into_iter().map(Rc::new) {
+        for &port in &server.ports {
+            let addr = SocketAddrV4::new(server.host, port);
+            match groups.iter_mut().find(|(a, _)| *a == addr) {
+                Some((_, group)) => group.push(Rc::clone(&server)),
+                None => groups.push((addr, vec![Rc::clone(&server)])),
+            }
+        }
+    }
+    groups
+}
+
+/// `server #1 [a.local], server #2` : pour le message de démarrage.
+fn describe(servers: &[Rc<ServerConfig>]) -> String {
+    let parts: Vec<String> = servers
+        .iter()
+        .map(|s| {
+            if s.server_names.is_empty() {
+                format!("server #{}", s.number)
+            } else {
+                format!("server #{} {}", s.number, s.server_names.join(" "))
+            }
+        })
+        .collect();
+    parts.join(", ")
 }

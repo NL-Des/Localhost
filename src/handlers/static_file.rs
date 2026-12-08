@@ -10,15 +10,16 @@ use crate::http::request::Request;
 use crate::http::response::Response;
 use crate::http::status::Status;
 
-pub fn serve(request: &Request, route: &Route) -> Response {
-    let fs_path = resolve(&route.root, &request.path);
+/// `root` : racine de la route ; `rel_path` : chemin de l'URL sans le préfixe de la route.
+pub fn serve(request: &Request, route: &Route, root: &Path, rel_path: &str) -> Response {
+    let fs_path = resolve(root, rel_path);
 
     let meta = match fs::metadata(&fs_path) {
         Ok(meta) => meta,
         Err(e) => return error_page::response(error_page::status_for_io(&e)),
     };
     // Le chemin est déjà normalisé, mais un lien symbolique pourrait sortir de la racine.
-    if !inside_root(&route.root, &fs_path) {
+    if !inside_root(root, &fs_path) {
         return error_page::response(Status::FORBIDDEN);
     }
 
@@ -66,7 +67,7 @@ fn send_file(path: &Path) -> Response {
     }
 }
 
-/// `root` + chemin d'URL (normalisé, donc sans `..`).
+/// `root` + chemin relatif à la route (normalisé, donc sans `..`).
 fn resolve(root: &Path, url_path: &str) -> PathBuf {
     root.join(url_path.trim_start_matches('/'))
 }

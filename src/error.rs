@@ -4,19 +4,23 @@ use std::fmt;
 use std::io;
 
 #[derive(Debug)]
-#[allow(dead_code)] // utilisé à partir de l'étape 4 (config)
 pub enum Error {
     /// Erreur système (appel libc, fichier…).
     Io(io::Error),
-    /// Erreur dans le fichier de configuration.
-    Config { line: usize, msg: String },
+    /// Erreur dans le fichier de configuration (`line` = 0 : le fichier entier).
+    Config {
+        file: String,
+        line: usize,
+        msg: String,
+    },
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io(e) => write!(f, "erreur d'E/S : {e}"),
-            Error::Config { line, msg } => write!(f, "config:{line}: {msg}"),
+            Error::Config { file, line: 0, msg } => write!(f, "{file}: {msg}"),
+            Error::Config { file, line, msg } => write!(f, "{file}:{line}: {msg}"),
         }
     }
 }

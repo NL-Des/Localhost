@@ -12,12 +12,15 @@ use crate::http::response::Response;
 use crate::http::status::Status;
 
 /// Construit la réponse d'une requête complète (aucune E/S réseau).
-pub fn handle(request: &Request, route: &Route) -> Response {
-    if !route.methods.contains(&request.method) {
-        return error_page::method_not_allowed(&route.methods);
-    }
+/// Le routeur a déjà vérifié redirection, méthode et taille du corps.
+/// `rel_path` : chemin de la requête sans le préfixe de la route.
+pub fn handle(request: &Request, route: &Route, rel_path: &str) -> Response {
+    let Some(root) = &route.root else {
+        // Impossible après validation : une route sans root est une redirection.
+        return error_page::response(Status::INTERNAL_SERVER_ERROR);
+    };
     match request.method {
-        Method::Get => static_file::serve(request, route),
+        Method::Get => static_file::serve(request, route, root, rel_path),
         // Étape 5 : POST (upload) et DELETE.
         _ => error_page::response(Status::NOT_IMPLEMENTED),
     }

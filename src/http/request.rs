@@ -27,7 +27,7 @@ pub enum Method {
 
 impl Method {
     /// Méthode connue ? (`None` → 501 Not Implemented.)
-    fn parse(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "GET" => Method::Get,
             "HEAD" => Method::Head,

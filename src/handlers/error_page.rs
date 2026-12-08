@@ -1,8 +1,12 @@
-//! Pages d'erreur par défaut, générées en mémoire.
-//! Étape 4 : pages personnalisées (`error_page 404 ./www/errors/404.html`).
+//! Pages d'erreur par défaut, générées en mémoire, et pages personnalisées
+//! (`error_page 404 ./www/errors/404.html`).
 
+use std::collections::HashMap;
+use std::fs;
 use std::io;
+use std::path::PathBuf;
 
+use crate::http::mime;
 use crate::http::request::Method;
 use crate::http::response::{Response, SERVER_NAME};
 use crate::http::status::Status;
@@ -19,7 +23,31 @@ pub fn response(status: Status) -> Response {
          </body>\n\
          </html>\n"
     );
-    Response::new(status).body(body.into_bytes(), "text/html; charset=utf-8")
+    Response::new(status)
+        .body(body.into_bytes(), "text/html; charset=utf-8")
+        .default_page()
+}
+
+/// Remplace une page d'erreur par défaut par la page configurée pour son code.
+/// Si le fichier ne peut pas être lu, la page par défaut est gardée.
+/// Lecture disque bloquante, tolérée (les fichiers réguliers ne passent pas par epoll).
+pub fn customize(response: Response, pages: &HashMap<u16, PathBuf>) -> Response {
+    if !response.is_default_page() {
+        return response;
+    }
+    let Some(path) = pages.get(&response.status().code()) else {
+        return response;
+    };
+    match fs::read(path) {
+        Ok(bytes) => response.body(bytes, mime::from_path(path)),
+        Err(e) => {
+            eprintln!(
+                "page d'erreur {} : {e} (page par défaut servie)",
+                path.display()
+            );
+            response
+        }
+    }
 }
 
 /// 405 avec l'en-tête `Allow` obligatoire.

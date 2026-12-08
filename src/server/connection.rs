@@ -14,17 +14,15 @@ use std::net::SocketAddrV4;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 
-use crate::config::Route;
-use crate::handlers::{self, error_page};
+use crate::config::ServerConfig;
 use crate::http::request::{self, BodyKind, Request};
 use crate::http::response::{FileBody, Response};
+use crate::http::router;
 use crate::http::status::Status;
 use crate::net::{self, epoll, socket};
 
 /// Taille lue par un `recv`.
 const READ_CHUNK: usize = 16 * 1024;
-/// Limite provisoire du corps (étape 4-5 : `client_body_size`).
-const MAX_BODY_SIZE: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -53,8 +51,9 @@ pub enum Progress {
 pub struct Connection {
     fd: OwnedFd,
     peer: SocketAddrV4,
-    /// Route servie (étape 4 : serveurs rattachés au listener + routeur).
-    route: Rc<Route>,
+    /// Serveurs rattachés au listener qui a accepté ce client (virtual hosts).
+    /// Le premier est le serveur par défaut.
+    servers: Rc<Vec<Rc<ServerConfig>>>,
     state: State,
     /// Octets reçus et pas encore consommés (peut contenir la requête suivante : pipelining).
     read_buf: Vec<u8>,
@@ -71,11 +70,11 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub fn new(fd: OwnedFd, peer: SocketAddrV4, route: Rc<Route>) -> Self {
+    pub fn new(fd: OwnedFd, peer: SocketAddrV4, servers: Rc<Vec<Rc<ServerConfig>>>) -> Self {
         Self {
             fd,
             peer,
-            route,
+            servers,
             state: State::ReadingHeaders,
             read_buf: Vec::new(),
             write_buf: Vec::new(),
@@ -183,14 +182,24 @@ impl Connection {
                         Err(status) => return self.fail(status),
                     };
                     let body_len = match body {
-                        BodyKind::Length(n) if n > MAX_BODY_SIZE => {
-                            return self.fail(Status::PAYLOAD_TOO_LARGE);
-                        }
                         BodyKind::Length(n) => n,
                         // Étape 5 : décodeur chunked.
                         BodyKind::Chunked => return self.fail(Status::NOT_IMPLEMENTED),
                     };
                     self.keep_alive = request.keep_alive();
+
+                    // Route absente, redirect, 405 ou 413 : réponse sans lire le corps.
+                    if let Some(response) = router::precheck(&self.servers, &request, body_len) {
+                        if body_len == 0 {
+                            self.read_buf.drain(..end + 4);
+                        } else {
+                            // Corps non lu : le flux n'est plus synchronisé, on fermera.
+                            self.keep_alive = false;
+                            self.read_buf.clear();
+                        }
+                        self.respond(&request, response);
+                        return Progress::Continue;
+                    }
                     self.request = Some(request);
                     self.state = State::ReadingBody {
                         body_start: end + 4,
@@ -220,15 +229,8 @@ impl Connection {
                     let Some(request) = self.request.take() else {
                         return self.fail(Status::INTERNAL_SERVER_ERROR);
                     };
-                    let response = handlers::handle(&request, &self.route);
-                    eprintln!(
-                        "{} \"{} {}\" -> {}",
-                        self.peer,
-                        request.method.as_str(),
-                        request.target,
-                        response.status().code()
-                    );
-                    self.start_response(response);
+                    let response = router::handle(&self.servers, &request);
+                    self.respond(&request, response);
                     return Progress::Continue;
                 }
                 State::WaitingCgi | State::Writing => return Progress::Continue,
@@ -242,8 +244,20 @@ impl Connection {
         self.keep_alive = false;
         self.request = None;
         self.read_buf.clear();
-        self.start_response(error_page::response(status));
+        self.start_response(router::error(&self.servers, status));
         Progress::Continue
+    }
+
+    /// Journalise puis prépare l'envoi de la réponse à `request`.
+    fn respond(&mut self, request: &Request, response: Response) {
+        eprintln!(
+            "{} \"{} {}\" -> {}",
+            self.peer,
+            request.method.as_str(),
+            request.target,
+            response.status().code()
+        );
+        self.start_response(response);
     }
 
     fn start_response(&mut self, response: Response) {

@@ -22,7 +22,10 @@ enum Body {
 pub struct Response {
     status: Status,
     headers: Vec<(String, String)>,
+    content_type: Option<String>,
     body: Body,
+    /// Page d'erreur générée par défaut : remplaçable par une page `error_page`.
+    default_page: bool,
 }
 
 /// Reste d'un fichier à envoyer après les en-têtes.
@@ -56,7 +59,9 @@ impl Response {
         Self {
             status,
             headers: Vec::new(),
+            content_type: None,
             body: Body::Bytes(Vec::new()),
+            default_page: false,
         }
     }
 
@@ -69,18 +74,28 @@ impl Response {
         self
     }
 
-    /// Corps en mémoire.
-    pub fn body(self, bytes: Vec<u8>, content_type: &str) -> Self {
-        let mut response = self.header("Content-Type", content_type);
-        response.body = Body::Bytes(bytes);
-        response
+    /// Corps en mémoire (remplace le corps précédent).
+    pub fn body(mut self, bytes: Vec<u8>, content_type: &str) -> Self {
+        self.content_type = Some(content_type.to_string());
+        self.body = Body::Bytes(bytes);
+        self
     }
 
     /// Corps lu depuis un fichier de `len` octets.
-    pub fn file(self, file: File, len: u64, content_type: &str) -> Self {
-        let mut response = self.header("Content-Type", content_type);
-        response.body = Body::File { file, len };
-        response
+    pub fn file(mut self, file: File, len: u64, content_type: &str) -> Self {
+        self.content_type = Some(content_type.to_string());
+        self.body = Body::File { file, len };
+        self
+    }
+
+    /// Marque la réponse comme page d'erreur par défaut (voir `error_page::customize`).
+    pub fn default_page(mut self) -> Self {
+        self.default_page = true;
+        self
+    }
+
+    pub fn is_default_page(&self) -> bool {
+        self.default_page
     }
 
     /// Sérialise les en-têtes (et le corps s'il est en mémoire).
@@ -109,6 +124,9 @@ impl Response {
         }
         let connection = if keep_alive { "keep-alive" } else { "close" };
         head.push_str(&format!("Connection: {connection}\r\n"));
+        if let Some(content_type) = &self.content_type {
+            head.push_str(&format!("Content-Type: {content_type}\r\n"));
+        }
         for (name, value) in &self.headers {
             head.push_str(&format!("{name}: {value}\r\n"));
         }
