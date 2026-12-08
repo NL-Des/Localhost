@@ -17,11 +17,12 @@ use std::net::SocketAddrV4;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 
+use crate::cgi;
 use crate::config::ServerConfig;
 use crate::http::chunked::ChunkedDecoder;
 use crate::http::request::{self, BodyKind, Request, Version};
 use crate::http::response::{FileBody, Response};
-use crate::http::router;
+use crate::http::router::{self, Handled};
 use crate::http::status::Status;
 use crate::net::{self, epoll, socket};
 use crate::session::Sessions;
@@ -39,8 +40,9 @@ pub enum State {
     ReadingBody,
     /// Requête complète : on construit la réponse (aucune E/S réseau).
     Processing,
-    /// Un script CGI tourne pour cette connexion.
-    #[allow(dead_code)] // utilisé à l'étape 7
+    /// Un script CGI tourne pour cette connexion. On continue d'écouter le
+    /// socket : `recv` = 0 signale un client parti (le script est alors tué),
+    /// et d'éventuelles requêtes pipelinées sont mises en attente dans le tampon.
     WaitingCgi,
     /// Réponse prête : on l'envoie par morceaux, un `send` par réveil.
     Writing,
@@ -59,16 +61,20 @@ enum BodyReader {
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
 /// Ce que la boucle doit faire après un événement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Progress {
     /// Garder la connexion (en mettant à jour l'intérêt epoll si besoin).
     Continue,
     /// Fermer la connexion (via `close_connection`).
     Close,
+    /// Lancer ce script CGI ; la connexion est passée en `WaitingCgi`.
+    StartCgi(Box<cgi::Job>),
 }
 
 pub struct Connection {
     fd: OwnedFd,
+    /// Adresse du listener qui a accepté ce client (`SERVER_PORT` en CGI).
+    local: SocketAddrV4,
     peer: SocketAddrV4,
     /// Serveurs rattachés au listener qui a accepté ce client (virtual hosts).
     /// Le premier est le serveur par défaut.
@@ -90,9 +96,15 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub fn new(fd: OwnedFd, peer: SocketAddrV4, servers: Rc<Vec<Rc<ServerConfig>>>) -> Self {
+    pub fn new(
+        fd: OwnedFd,
+        local: SocketAddrV4,
+        peer: SocketAddrV4,
+        servers: Rc<Vec<Rc<ServerConfig>>>,
+    ) -> Self {
         Self {
             fd,
+            local,
             peer,
             servers,
             state: State::ReadingHeaders,
@@ -115,9 +127,9 @@ impl Connection {
     /// réponse est prête : sinon epoll réveillerait la boucle en permanence.
     pub fn interest(&self) -> u32 {
         match self.state {
-            State::ReadingHeaders | State::ReadingBody => epoll::READ,
+            State::ReadingHeaders | State::ReadingBody | State::WaitingCgi => epoll::READ,
             State::SendingContinue | State::Writing => epoll::WRITE,
-            State::Processing | State::WaitingCgi => epoll::NONE,
+            State::Processing => epoll::NONE,
         }
     }
 
@@ -296,17 +308,46 @@ impl Connection {
                     self.state = State::Processing;
                 }
                 State::Processing => {
-                    let Some(request) = self.request.take() else {
+                    let Some(mut request) = self.request.take() else {
                         return self.fail(Status::INTERNAL_SERVER_ERROR);
                     };
-                    let response = router::handle(&self.servers, &request, sessions);
-                    self.respond(&request, response);
-                    return Progress::Continue;
+                    let client = cgi::Client {
+                        local: self.local,
+                        peer: self.peer,
+                    };
+                    match router::handle(&self.servers, &request, sessions, client) {
+                        Handled::Response(response) => {
+                            self.respond(&request, response);
+                            return Progress::Continue;
+                        }
+                        Handled::Cgi(mut job) => {
+                            // Le corps part sur le stdin du script ; la requête
+                            // est gardée pour le journal et les pages d'erreur.
+                            job.input = std::mem::take(&mut request.body);
+                            self.request = Some(request);
+                            self.state = State::WaitingCgi;
+                            return Progress::StartCgi(Box::new(job));
+                        }
+                    }
                 }
                 State::SendingContinue | State::WaitingCgi | State::Writing => {
                     return Progress::Continue;
                 }
             }
+        }
+    }
+
+    /// Le CGI est terminé (ou a échoué) : on envoie sa réponse.
+    pub fn finish_cgi(&mut self, response: Response) {
+        if self.state != State::WaitingCgi {
+            return;
+        }
+        match self.request.take() {
+            Some(request) => {
+                let response = router::finish(&self.servers, &request, response);
+                self.respond(&request, response);
+            }
+            None => self.start_response(response),
         }
     }
 

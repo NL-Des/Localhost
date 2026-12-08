@@ -8,7 +8,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 
 /// Convertit le retour d'un appel libc (`-1` = erreur) en `io::Result`.
 /// L'erreur est lue dans `errno` via `last_os_error`.
-fn cvt(ret: libc::c_int) -> io::Result<libc::c_int> {
+pub(crate) fn cvt(ret: libc::c_int) -> io::Result<libc::c_int> {
     if ret == -1 {
         Err(io::Error::last_os_error())
     } else {
@@ -17,7 +17,7 @@ fn cvt(ret: libc::c_int) -> io::Result<libc::c_int> {
 }
 
 /// Idem pour les appels qui renvoient un `ssize_t` (recv, send).
-fn cvt_size(ret: libc::ssize_t) -> io::Result<usize> {
+pub(crate) fn cvt_size(ret: libc::ssize_t) -> io::Result<usize> {
     if ret < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -27,7 +27,7 @@ fn cvt_size(ret: libc::ssize_t) -> io::Result<usize> {
 }
 
 /// Prend possession d'un descripteur fraîchement renvoyé par le noyau.
-fn owned(fd: libc::c_int) -> OwnedFd {
+pub(crate) fn owned(fd: libc::c_int) -> OwnedFd {
     // SAFETY : `fd` vient d'être créé par le noyau et n'appartient à personne d'autre.
     unsafe { OwnedFd::from_raw_fd(fd) }
 }

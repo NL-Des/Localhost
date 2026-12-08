@@ -11,11 +11,14 @@ use std::net::SocketAddrV4;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::connection::{Connection, Progress};
 use super::timeout::Sweeper;
+use crate::cgi::{self, CgiProcess, output, process};
 use crate::config::ServerConfig;
+use crate::handlers::error_page;
+use crate::http::status::Status;
 use crate::net::{self, epoll, epoll::Epoll, epoll::Event, socket};
 use crate::session::{SESSION_TTL, Sessions};
 
@@ -23,6 +26,8 @@ use crate::session::{SESSION_TTL, Sessions};
 const MAX_EVENTS: usize = 1024;
 /// `epoll_wait` se réveille au moins une fois par seconde (balayage des timeouts, étape 8).
 const WAIT_TIMEOUT_MS: i32 = 1000;
+/// Durée maximale d'un script CGI : au-delà, SIGKILL et 504.
+const CGI_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Un socket d'écoute par couple `host:port`, et les serveurs qui y sont
 /// rattachés (virtual hosts, choisis ensuite par l'en-tête `Host`).
@@ -36,8 +41,12 @@ pub struct EventLoop {
     epoll: Epoll,
     listeners: HashMap<RawFd, Listener>,
     connections: HashMap<RawFd, Connection>,
-    /// fd d'un pipe CGI -> fd du client propriétaire (rempli à l'étape 7).
+    /// fd d'un pipe CGI -> fd du client propriétaire.
     cgi_pipes: HashMap<RawFd, RawFd>,
+    /// fd du client -> script CGI qui calcule sa réponse.
+    cgis: HashMap<RawFd, CgiProcess>,
+    /// Scripts tués pas encore récupérés par `waitpid` (évite les zombies).
+    orphans: Vec<libc::pid_t>,
     /// Sessions de tous les clients (cookie `session_id`).
     sessions: Sessions,
     sweeper: Sweeper,
@@ -79,6 +88,8 @@ impl EventLoop {
             listeners,
             connections: HashMap::new(),
             cgi_pipes: HashMap::new(),
+            cgis: HashMap::new(),
+            orphans: Vec::new(),
             sessions: Sessions::new(SESSION_TTL),
             sweeper: Sweeper::new(Instant::now()),
         })
@@ -92,7 +103,9 @@ impl EventLoop {
             for &event in &events {
                 self.dispatch(event);
             }
-            self.sweep(Instant::now());
+            let now = Instant::now();
+            self.poll_cgis(now);
+            self.sweep(now);
         }
     }
 
@@ -115,8 +128,9 @@ impl EventLoop {
             self.accept_one(fd);
             return;
         }
-        if self.cgi_pipes.contains_key(&fd) {
-            return; // étape 7 : lecture/écriture des pipes CGI
+        if let Some(&client) = self.cgi_pipes.get(&fd) {
+            self.on_cgi_pipe(client, event);
+            return;
         }
 
         let progress = {
@@ -137,7 +151,163 @@ impl EventLoop {
         match progress {
             Progress::Continue => self.update_interest(fd),
             Progress::Close => self.close_connection(fd),
+            Progress::StartCgi(job) => self.start_cgi(fd, *job),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // CGI
+    // -----------------------------------------------------------------------
+
+    /// Lance le script et enregistre ses pipes dans epoll (stdin en écriture
+    /// s'il y a un corps à transmettre, stdout en lecture).
+    fn start_cgi(&mut self, client: RawFd, job: cgi::Job) {
+        let name = job.name.clone();
+        let process = match cgi::spawn(job) {
+            Ok(process) => process,
+            Err(e) => {
+                eprintln!("cgi {name} : lancement impossible : {e}");
+                self.answer_cgi(client, error_page::response(Status::INTERNAL_SERVER_ERROR));
+                return;
+            }
+        };
+        let pipes = [
+            (process.stdin_fd(), epoll::WRITE),
+            (process.stdout_fd(), epoll::READ),
+        ];
+        self.cgis.insert(client, process);
+        for (pipe, interest) in pipes {
+            let Some(pipe) = pipe else { continue };
+            if let Err(e) = self.epoll.add(pipe, interest) {
+                eprintln!("cgi {name} : epoll add {pipe} : {e}");
+                self.abort_cgi(client);
+                self.answer_cgi(client, error_page::response(Status::INTERNAL_SERVER_ERROR));
+                return;
+            }
+            self.cgi_pipes.insert(pipe, client);
+        }
+        self.update_interest(client);
+    }
+
+    /// Un pipe CGI est prêt : **une** écriture (stdin) ou **une** lecture (stdout).
+    fn on_cgi_pipe(&mut self, client: RawFd, event: Event) {
+        let Some(process) = self.cgis.get_mut(&client) else {
+            self.cgi_pipes.remove(&event.fd);
+            return;
+        };
+        if process.stdin_fd() == Some(event.fd) {
+            // EPOLLERR sur stdin : le script a fermé son entrée.
+            let done = event.failed || !matches!(process.write_input(), Ok(false));
+            if done {
+                self.release_pipe(event.fd);
+                if let Some(process) = self.cgis.get_mut(&client) {
+                    process.close_stdin();
+                }
+            }
+        } else if process.stdout_fd() == Some(event.fd) {
+            // EPOLLHUP sur stdout : le script a fermé, mais des données peuvent rester.
+            match process.read_output() {
+                Ok(false) => return,
+                Ok(true) => {
+                    self.release_pipe(event.fd);
+                    if let Some(process) = self.cgis.get_mut(&client) {
+                        process.close_stdout();
+                    }
+                }
+                Err(e) => {
+                    eprintln!("cgi {} : lecture : {e}", process.name);
+                    self.abort_cgi(client);
+                    self.answer_cgi(client, error_page::response(Status::INTERNAL_SERVER_ERROR));
+                    return;
+                }
+            }
+        }
+        self.try_finish_cgi(client);
+    }
+
+    /// Si le script a fermé sa sortie et s'est terminé, construit la réponse.
+    fn try_finish_cgi(&mut self, client: RawFd) {
+        let Some(process) = self.cgis.get_mut(&client) else {
+            return;
+        };
+        let Some(exit) = process.finished() else {
+            return;
+        };
+        let name = process.name.clone();
+        let out = process.take_output();
+        self.abort_cgi(client); // déjà terminé : ne fait que libérer stdin s'il restait ouvert
+
+        let response = if exit.success() {
+            output::to_response(&out).unwrap_or_else(|e| {
+                eprintln!("cgi {name} : sortie invalide : {e}");
+                error_page::response(Status::INTERNAL_SERVER_ERROR)
+            })
+        } else {
+            eprintln!("cgi {name} : {exit}");
+            error_page::response(Status::INTERNAL_SERVER_ERROR)
+        };
+        self.answer_cgi(client, response);
+    }
+
+    /// À chaque tour de boucle : `waitpid(WNOHANG)` des scripts en cours et
+    /// des scripts tués (pas de zombie), et timeout des scripts trop longs.
+    fn poll_cgis(&mut self, now: Instant) {
+        self.orphans
+            .retain(|&pid| process::wait_nohang(pid).is_none());
+        if self.cgis.is_empty() {
+            return;
+        }
+        let clients: Vec<RawFd> = self.cgis.keys().copied().collect();
+        for client in clients {
+            let Some(process) = self.cgis.get_mut(&client) else {
+                continue;
+            };
+            process.try_wait();
+            if process.elapsed(now) > CGI_TIMEOUT {
+                eprintln!(
+                    "cgi {} : délai de {} s dépassé, script tué",
+                    process.name,
+                    CGI_TIMEOUT.as_secs()
+                );
+                self.abort_cgi(client);
+                self.answer_cgi(client, error_page::response(Status::GATEWAY_TIMEOUT));
+            } else {
+                self.try_finish_cgi(client);
+            }
+        }
+    }
+
+    /// Retire un pipe d'epoll et de la table (avant sa fermeture).
+    fn release_pipe(&mut self, pipe: RawFd) {
+        if let Err(e) = self.epoll.delete(pipe) {
+            eprintln!("epoll del {pipe} : {e}");
+        }
+        self.cgi_pipes.remove(&pipe);
+    }
+
+    /// Désenregistre les pipes du script de `client`, les ferme et tue le
+    /// script s'il tourne encore (il sera récupéré plus tard par `waitpid`).
+    fn abort_cgi(&mut self, client: RawFd) {
+        let Some(process) = self.cgis.remove(&client) else {
+            return;
+        };
+        for pipe in [process.stdin_fd(), process.stdout_fd()]
+            .into_iter()
+            .flatten()
+        {
+            self.release_pipe(pipe);
+        }
+        if let Some(pid) = process.kill() {
+            self.orphans.push(pid);
+        }
+    }
+
+    /// Envoie la réponse du CGI au client.
+    fn answer_cgi(&mut self, client: RawFd, response: crate::http::response::Response) {
+        if let Some(conn) = self.connections.get_mut(&client) {
+            conn.finish_cgi(response);
+        }
+        self.update_interest(client);
     }
 
     /// Le listener est lisible : **un** `accept`, puis enregistrement du client en lecture.
@@ -155,7 +325,7 @@ impl EventLoop {
             }
         };
 
-        let mut conn = Connection::new(fd, peer, Rc::clone(&listener.servers));
+        let mut conn = Connection::new(fd, listener.addr, peer, Rc::clone(&listener.servers));
         let raw = conn.raw_fd();
         let interest = conn.interest();
         if let Err(e) = self.epoll.add(raw, interest) {
@@ -193,8 +363,8 @@ impl EventLoop {
         if let Err(e) = self.epoll.delete(fd) {
             eprintln!("epoll del {fd} : {e}");
         }
-        // Étape 7 : tuer le script, fermer et désenregistrer ses pipes.
-        self.cgi_pipes.retain(|_, owner| *owner != fd);
+        // Client parti pendant un CGI : le script est tué, ses pipes fermés.
+        self.abort_cgi(fd);
         drop(conn); // close(fd)
     }
 }

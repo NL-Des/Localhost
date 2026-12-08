@@ -56,7 +56,6 @@ pub struct Route {
     /// `redirect [code] url` : prioritaire sur tout le reste.
     pub redirect: Option<Redirect>,
     /// Extension (avec le point) -> interpréteur.
-    #[allow(dead_code)] // utilisé à l'étape 7 (CGI)
     pub cgi: HashMap<String, PathBuf>,
     /// Remplace la valeur du serveur pour cette route.
     pub client_body_size: Option<usize>,
