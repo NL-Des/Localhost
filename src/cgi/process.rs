@@ -176,6 +176,19 @@ impl CgiProcess {
     }
 }
 
+/// `waitpid` bloquant, pour l'arrêt du serveur : le script vient de recevoir
+/// SIGKILL, l'attente est donc très courte.
+pub fn wait_blocking(pid: libc::pid_t) {
+    let mut status: libc::c_int = 0;
+    loop {
+        // SAFETY : `status` est un c_int valide en écriture.
+        let ret = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        if ret != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
+    }
+}
+
 /// `waitpid(pid, WNOHANG)` : `Some` si l'enfant est terminé (ou n'existe plus).
 pub fn wait_nohang(pid: libc::pid_t) -> Option<Exit> {
     let mut status: libc::c_int = 0;

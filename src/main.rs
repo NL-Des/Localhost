@@ -30,6 +30,7 @@ fn run(config_path: &str) -> Result<(), Error> {
         servers.len()
     );
     net::ignore_sigpipe()?;
+    net::handle_shutdown_signals()?;
     let mut server = EventLoop::new(servers)?;
     server.run()?;
     Ok(())

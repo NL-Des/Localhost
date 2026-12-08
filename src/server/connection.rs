@@ -16,6 +16,7 @@
 use std::net::SocketAddrV4;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use crate::cgi;
 use crate::config::ServerConfig;
@@ -57,6 +58,28 @@ enum BodyReader {
     Chunked(ChunkedDecoder),
 }
 
+/// Une requête commencée doit avoir tous ses en-têtes dans ce délai (sinon 408).
+/// Compté depuis le premier octet : un client qui envoie un octet de temps en
+/// temps (« slowloris ») ne peut pas garder la connexion indéfiniment.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connexion keep-alive (ou neuve) sans aucune requête : fermeture silencieuse.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pendant le corps : silence maximal entre deux `recv` (sinon 408).
+const BODY_TIMEOUT: Duration = Duration::from_secs(20);
+/// Pendant l'envoi : silence maximal entre deux `send` (client qui ne lit plus).
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Verdict du balayage des timeouts pour une connexion.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Timeout {
+    /// Rien à faire.
+    None,
+    /// Fermer sans rien envoyer.
+    Close,
+    /// Une `408 Request Timeout` a été préparée ; elle part puis on ferme.
+    Respond,
+}
+
 /// Réponse intermédiaire à `Expect: 100-continue`.
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
@@ -91,6 +114,11 @@ pub struct Connection {
     request: Option<Request>,
     body_reader: BodyReader,
     keep_alive: bool,
+    /// Dernier `recv` ou `send` réussi (ou création de la connexion).
+    last_activity: Instant,
+    /// Arrivée du premier octet de la requête en cours : délai des en-têtes
+    /// et durée affichée dans le journal.
+    started: Option<Instant>,
     /// Intérêt actuellement enregistré dans epoll (évite un `epoll_ctl` inutile).
     pub registered: u32,
 }
@@ -115,6 +143,8 @@ impl Connection {
             request: None,
             body_reader: BodyReader::Length(0),
             keep_alive: true,
+            last_activity: Instant::now(),
+            started: None,
             registered: epoll::NONE,
         }
     }
@@ -141,6 +171,7 @@ impl Connection {
         match socket::recv(&self.fd, &mut buf) {
             Ok(0) => Progress::Close, // le client a fermé
             Ok(n) => {
+                self.last_activity = Instant::now();
                 self.read_buf
                     .extend_from_slice(buf.get(..n).unwrap_or_default());
                 self.advance(sessions)
@@ -175,7 +206,10 @@ impl Connection {
 
         let pending = self.write_buf.get(self.write_pos..).unwrap_or_default();
         match socket::send(&self.fd, pending) {
-            Ok(n) => self.write_pos += n,
+            Ok(n) => {
+                self.write_pos += n;
+                self.last_activity = Instant::now();
+            }
             Err(e) if net::is_transient(&e) => return Progress::Continue,
             Err(_) => return Progress::Close,
         }
@@ -199,7 +233,10 @@ impl Connection {
     fn send_continue(&mut self, sessions: &mut Sessions) -> Progress {
         let pending = self.write_buf.get(self.write_pos..).unwrap_or_default();
         match socket::send(&self.fd, pending) {
-            Ok(n) => self.write_pos += n,
+            Ok(n) => {
+                self.write_pos += n;
+                self.last_activity = Instant::now();
+            }
             Err(e) if net::is_transient(&e) => return Progress::Continue,
             Err(_) => return Progress::Close,
         }
@@ -219,14 +256,19 @@ impl Connection {
         loop {
             match self.state {
                 State::ReadingHeaders => {
+                    if self.started.is_none() && !self.read_buf.is_empty() {
+                        self.started = Some(Instant::now());
+                    }
                     let Some(end) = find(&self.read_buf, b"\r\n\r\n") else {
-                        if self.read_buf.len() > request::MAX_HEADER_SIZE {
-                            return self.fail(Status::HEADER_FIELDS_TOO_LARGE);
+                        if let Some(status) = request::oversized_head(&self.read_buf) {
+                            return self.fail(status);
                         }
                         return Progress::Continue;
                     };
-                    if end > request::MAX_HEADER_SIZE {
-                        return self.fail(Status::HEADER_FIELDS_TOO_LARGE);
+                    if let Some(status) =
+                        request::oversized_head(self.read_buf.get(..end).unwrap_or_default())
+                    {
+                        return self.fail(status);
                     }
                     let parsed = self
                         .read_buf
@@ -337,6 +379,35 @@ impl Connection {
         }
     }
 
+    /// Appelé par le balayage périodique (une fois par seconde).
+    /// Un CGI en cours a son propre délai, géré par la boucle.
+    pub fn check_timeout(&mut self, now: Instant) -> Timeout {
+        let idle = now.saturating_duration_since(self.last_activity);
+        let timed_out = match self.state {
+            State::ReadingHeaders => match self.started {
+                // Rien reçu depuis la dernière réponse : keep-alive inactif.
+                None if idle > IDLE_TIMEOUT => return Timeout::Close,
+                None => false,
+                Some(t) => now.saturating_duration_since(t) > HEADER_TIMEOUT,
+            },
+            State::ReadingBody => idle > BODY_TIMEOUT,
+            // Le client ne lit pas ce qu'on lui envoie : inutile de lui répondre.
+            State::SendingContinue | State::Writing if idle > SEND_TIMEOUT => {
+                return Timeout::Close;
+            }
+            State::SendingContinue | State::Writing | State::Processing | State::WaitingCgi => {
+                false
+            }
+        };
+        if !timed_out {
+            return Timeout::None;
+        }
+        // Le délai d'envoi de la 408 repart de maintenant.
+        self.last_activity = now;
+        self.fail(Status::REQUEST_TIMEOUT);
+        Timeout::Respond
+    }
+
     /// Le CGI est terminé (ou a échoué) : on envoie sa réponse.
     pub fn finish_cgi(&mut self, response: Response) {
         if self.state != State::WaitingCgi {
@@ -362,7 +433,12 @@ impl Connection {
                 self.respond(&request, response);
             }
             None => {
-                eprintln!("{} requête refusée -> {}", self.peer, status.code());
+                let elapsed = self.elapsed();
+                eprintln!(
+                    "{} requête refusée -> {} ({elapsed})",
+                    self.peer,
+                    status.code()
+                );
                 self.start_response(router::error(&self.servers, status));
             }
         }
@@ -371,14 +447,24 @@ impl Connection {
 
     /// Journalise puis prépare l'envoi de la réponse à `request`.
     fn respond(&mut self, request: &Request, response: Response) {
+        let elapsed = self.elapsed();
         eprintln!(
-            "{} \"{} {}\" -> {}",
+            "{} {} {} -> {} ({elapsed})",
             self.peer,
             request.method.as_str(),
             request.target,
             response.status().code()
         );
         self.start_response(response);
+    }
+
+    /// Durée depuis le premier octet de la requête, pour le journal ; remet
+    /// le chronomètre à zéro pour la requête suivante.
+    fn elapsed(&mut self) -> String {
+        match self.started.take() {
+            Some(t) => format!("{:.1} ms", t.elapsed().as_secs_f64() * 1000.0),
+            None => "-".to_string(),
+        }
     }
 
     fn start_response(&mut self, response: Response) {

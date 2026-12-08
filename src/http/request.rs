@@ -11,6 +11,20 @@ use super::status::Status;
 pub const MAX_HEADER_SIZE: usize = 8 * 1024;
 /// Nombre maximal de lignes d'en-tête (431 au-delà).
 const MAX_HEADERS: usize = 100;
+/// Longueur maximale de la cible de la requête (414 au-delà).
+pub const MAX_URI_LENGTH: usize = 4096;
+
+/// En-têtes encore incomplets (`buf` sans `\r\n\r\n`) : déjà trop longs ?
+/// 414 si c'est la ligne de requête qui déborde (URI géante), sinon 431.
+pub fn oversized_head(buf: &[u8]) -> Option<Status> {
+    let line_end = buf.windows(2).position(|w| w == b"\r\n");
+    let line_len = line_end.unwrap_or(buf.len());
+    // Méthode + espaces + version : quelques dizaines d'octets de marge.
+    if line_len > MAX_URI_LENGTH + 32 {
+        return Some(Status::URI_TOO_LONG);
+    }
+    (buf.len() > MAX_HEADER_SIZE).then_some(Status::HEADER_FIELDS_TOO_LARGE)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -170,6 +184,9 @@ fn parse_request_line(line: &str) -> Result<(Method, &str, Version), Status> {
     };
     if method.is_empty() || !method.bytes().all(is_tchar) || target.is_empty() {
         return Err(Status::BAD_REQUEST);
+    }
+    if target.len() > MAX_URI_LENGTH {
+        return Err(Status::URI_TOO_LONG);
     }
 
     let version = match version {

@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use std::time::{Duration, Instant};
 
-use super::connection::{Connection, Progress};
+use super::connection::{Connection, Progress, Timeout};
 use super::timeout::Sweeper;
 use crate::cgi::{self, CgiProcess, output, process};
 use crate::config::ServerConfig;
@@ -28,6 +28,14 @@ const MAX_EVENTS: usize = 1024;
 const WAIT_TIMEOUT_MS: i32 = 1000;
 /// Durée maximale d'un script CGI : au-delà, SIGKILL et 504.
 const CGI_TIMEOUT: Duration = Duration::from_secs(10);
+/// Au-delà, les listeners sont mis en pause jusqu'à ce qu'une connexion se
+/// ferme (les clients attendent dans la file `listen` du noyau). Laisse de la
+/// marge sous la limite usuelle de 1024 fd pour les pipes CGI et les fichiers.
+const MAX_CONNECTIONS: usize = 768;
+/// Après un `accept` en échec faute de descripteurs (EMFILE…), délai avant
+/// de réessayer. Sans cette pause, le listener resterait prêt et la boucle
+/// tournerait à vide (epoll en level-triggered).
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 /// Un socket d'écoute par couple `host:port`, et les serveurs qui y sont
 /// rattachés (virtual hosts, choisis ensuite par l'en-tête `Host`).
@@ -50,6 +58,9 @@ pub struct EventLoop {
     /// Sessions de tous les clients (cookie `session_id`).
     sessions: Sessions,
     sweeper: Sweeper,
+    /// `Some(t)` : listeners retirés d'epoll (intérêt vide) ; on les réactive
+    /// à partir de `t` s'il y a de nouveau de la place.
+    accept_paused: Option<Instant>,
 }
 
 impl EventLoop {
@@ -92,25 +103,51 @@ impl EventLoop {
             orphans: Vec::new(),
             sessions: Sessions::new(SESSION_TTL),
             sweeper: Sweeper::new(Instant::now()),
+            accept_paused: None,
         })
     }
 
-    /// Boucle infinie. Ne rend la main que si `epoll_wait` lui-même échoue.
+    /// Tourne jusqu'à SIGINT / SIGTERM, puis arrête proprement. Ne rend la
+    /// main plus tôt que si `epoll_wait` lui-même échoue.
     pub fn run(&mut self) -> io::Result<()> {
         let mut events = Vec::with_capacity(MAX_EVENTS);
-        loop {
-            self.epoll.wait(&mut events, WAIT_TIMEOUT_MS)?;
+        while !net::shutdown_requested() {
+            // Listeners en pause : on se réveille plus souvent pour les relancer.
+            let timeout = match self.accept_paused {
+                Some(_) => ACCEPT_RETRY.as_millis() as i32,
+                None => WAIT_TIMEOUT_MS,
+            };
+            self.epoll.wait(&mut events, timeout)?;
             for &event in &events {
                 self.dispatch(event);
             }
             let now = Instant::now();
             self.poll_cgis(now);
             self.sweep(now);
+            self.resume_accept(now);
         }
+        self.shutdown();
+        Ok(())
     }
 
-    /// Au plus une fois par seconde : sessions expirées
-    /// (étape 8 : connexions et CGI inactifs).
+    /// Arrêt propre : scripts CGI tués et récupérés, clients et listeners fermés.
+    fn shutdown(&mut self) {
+        eprintln!(
+            "localhost : arrêt ({} connexion(s), {} CGI en cours)",
+            self.connections.len(),
+            self.cgis.len()
+        );
+        let clients: Vec<RawFd> = self.connections.keys().copied().collect();
+        for fd in clients {
+            self.close_connection(fd); // tue aussi le CGI du client
+        }
+        for pid in self.orphans.drain(..) {
+            process::wait_blocking(pid);
+        }
+        self.listeners.clear(); // close() des sockets d'écoute
+    }
+
+    /// Au plus une fois par seconde : sessions expirées, connexions inactives.
     fn sweep(&mut self, now: Instant) {
         if !self.sweeper.due(now) {
             return;
@@ -119,6 +156,50 @@ impl EventLoop {
         if expired > 0 {
             eprintln!("{expired} session(s) expirée(s)");
         }
+
+        let fds: Vec<RawFd> = self.connections.keys().copied().collect();
+        for fd in fds {
+            let Some(conn) = self.connections.get_mut(&fd) else {
+                continue;
+            };
+            match conn.check_timeout(now) {
+                Timeout::None => {}
+                Timeout::Close => self.close_connection(fd),
+                Timeout::Respond => self.update_interest(fd), // 408 puis fermeture
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Acceptation : pause quand on manque de place ou de descripteurs
+    // -----------------------------------------------------------------------
+
+    /// Retire les listeners d'epoll jusqu'à `until` (au moins).
+    fn pause_accept(&mut self, until: Instant) {
+        if self.accept_paused.is_none() {
+            for &fd in self.listeners.keys() {
+                if let Err(e) = self.epoll.modify(fd, epoll::NONE) {
+                    eprintln!("epoll mod listener {fd} : {e}");
+                }
+            }
+        }
+        self.accept_paused = Some(until);
+    }
+
+    /// Réactive les listeners si le délai est passé et qu'il y a de la place.
+    fn resume_accept(&mut self, now: Instant) {
+        let Some(until) = self.accept_paused else {
+            return;
+        };
+        if now < until || self.connections.len() >= MAX_CONNECTIONS {
+            return;
+        }
+        for &fd in self.listeners.keys() {
+            if let Err(e) = self.epoll.modify(fd, epoll::READ) {
+                eprintln!("epoll mod listener {fd} : {e}");
+            }
+        }
+        self.accept_paused = None;
     }
 
     fn dispatch(&mut self, event: Event) {
@@ -318,8 +399,14 @@ impl EventLoop {
         let (fd, peer) = match socket::accept(&listener.fd) {
             Ok(accepted) => accepted,
             Err(e) if net::is_transient(&e) => return, // un autre réveil a déjà pris le client
+            Err(e) if net::is_resource_exhausted(&e) => {
+                // EMFILE… : le client reste dans la file du noyau ; on réessaie plus tard.
+                eprintln!("accept sur {} : {e} (nouvel essai dans {ACCEPT_RETRY:?})", listener.addr);
+                self.pause_accept(Instant::now() + ACCEPT_RETRY);
+                return;
+            }
             Err(e) => {
-                // ECONNABORTED, EMFILE… : on ne plante pas (étape 8 : gestion d'EMFILE).
+                // ECONNABORTED… : ce client-là est perdu, les autres continuent.
                 eprintln!("accept sur {} : {e}", listener.addr);
                 return;
             }
@@ -334,6 +421,10 @@ impl EventLoop {
         }
         conn.registered = interest;
         self.connections.insert(raw, conn);
+        if self.connections.len() >= MAX_CONNECTIONS {
+            eprintln!("{MAX_CONNECTIONS} connexions ouvertes : nouvelles connexions en attente");
+            self.pause_accept(Instant::now());
+        }
     }
 
     /// Met à jour l'intérêt epoll si l'état de la connexion l'a changé.

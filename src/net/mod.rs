@@ -5,6 +5,7 @@ pub mod socket;
 
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Convertit le retour d'un appel libc (`-1` = erreur) en `io::Result`.
 /// L'erreur est lue dans `errno` via `last_os_error`.
@@ -42,6 +43,41 @@ pub fn ignore_sigpipe() -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// Passe à vrai à la réception de SIGINT ou SIGTERM.
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Handler de signal : ne fait qu'une écriture atomique (async-signal-safe).
+extern "C" fn request_shutdown(_signal: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::Relaxed);
+}
+
+/// Installe le handler d'arrêt propre sur SIGINT (Ctrl+C) et SIGTERM.
+/// `epoll_wait` est alors interrompu (EINTR) et la boucle voit le drapeau.
+pub fn handle_shutdown_signals() -> io::Result<()> {
+    let handler = request_shutdown as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY : le handler ne fait qu'un store atomique, autorisé dans un handler.
+        if unsafe { libc::signal(signal, handler) } == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Un arrêt a-t-il été demandé (SIGINT / SIGTERM) ?
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN.load(Ordering::Relaxed)
+}
+
+/// Trop de descripteurs ouverts (processus ou système) ou mémoire noyau
+/// épuisée : `accept` réessaiera plus tard.
+pub fn is_resource_exhausted(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
 }
 
 /// Remplit `buf` d'octets aléatoires du noyau (`getrandom`, même source que
