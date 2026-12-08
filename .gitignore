@@ -1,0 +1,3 @@
+/target
+/www/uploads/*
+!/www/uploads/.gitkeep

@@ -1,0 +1,14 @@
+[package]
+name = "localhost"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libc = "0.2"
+
+# Robustesse : aucun plantage possible sur des données réseau ou disque.
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
