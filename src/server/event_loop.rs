@@ -9,8 +9,10 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddrV4;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::rc::Rc;
 
 use super::connection::{Connection, Progress};
+use crate::config::Route;
 use crate::net::{self, epoll, epoll::Epoll, epoll::Event, socket};
 
 /// Nombre max d'événements traités par `epoll_wait`.
@@ -30,12 +32,14 @@ pub struct EventLoop {
     connections: HashMap<RawFd, Connection>,
     /// fd d'un pipe CGI -> fd du client propriétaire (rempli à l'étape 7).
     cgi_pipes: HashMap<RawFd, RawFd>,
+    /// Route unique provisoire (étape 4 : serveurs rattachés à chaque listener).
+    route: Rc<Route>,
 }
 
 impl EventLoop {
     /// Ouvre un listener par adresse. Un `bind` qui échoue (port occupé…) est
     /// signalé puis ignoré ; on n'abandonne que s'il ne reste aucun listener.
-    pub fn new(addrs: &[SocketAddrV4]) -> io::Result<Self> {
+    pub fn new(addrs: &[SocketAddrV4], route: Route) -> io::Result<Self> {
         let epoll = Epoll::new(MAX_EVENTS)?;
         let mut listeners = HashMap::new();
 
@@ -60,6 +64,7 @@ impl EventLoop {
             listeners,
             connections: HashMap::new(),
             cgi_pipes: HashMap::new(),
+            route: Rc::new(route),
         })
     }
 
@@ -122,7 +127,7 @@ impl EventLoop {
             }
         };
 
-        let mut conn = Connection::new(fd, peer, listener.addr);
+        let mut conn = Connection::new(fd, peer, Rc::clone(&self.route));
         let raw = conn.raw_fd();
         let interest = conn.interest();
         if let Err(e) = self.epoll.add(raw, interest) {

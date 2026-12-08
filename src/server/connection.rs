@@ -12,14 +12,18 @@
 
 use std::net::SocketAddrV4;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::rc::Rc;
 
+use crate::config::Route;
+use crate::handlers::{self, error_page};
+use crate::http::request::{self, BodyKind, Request};
+use crate::http::response::{FileBody, Response};
+use crate::http::status::Status;
 use crate::net::{self, epoll, socket};
 
 /// Taille lue par un `recv`.
 const READ_CHUNK: usize = 16 * 1024;
-/// Au-delà, des en-têtes sans `\r\n\r\n` sont refusés (étape 3 : réponse 431).
-const MAX_HEADER_SIZE: usize = 8 * 1024;
-/// Limite provisoire du corps (étape 4-5 : `client_body_size` + réponse 413).
+/// Limite provisoire du corps (étape 4-5 : `client_body_size`).
 const MAX_BODY_SIZE: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,42 +50,38 @@ pub enum Progress {
     Close,
 }
 
-/// En-tête minimal extrait de la requête. Provisoire : remplacé par le vrai
-/// parseur (`http/request.rs`) à l'étape 3.
-#[derive(Debug)]
-struct Head {
-    request_line: String,
-    keep_alive: bool,
-}
-
 pub struct Connection {
     fd: OwnedFd,
     peer: SocketAddrV4,
-    local: SocketAddrV4,
+    /// Route servie (étape 4 : serveurs rattachés au listener + routeur).
+    route: Rc<Route>,
     state: State,
     /// Octets reçus et pas encore consommés (peut contenir la requête suivante : pipelining).
     read_buf: Vec<u8>,
-    /// Réponse en cours d'envoi, et ce qui en a déjà été envoyé.
+    /// Morceau de réponse en cours d'envoi, et ce qui en a déjà été envoyé.
     write_buf: Vec<u8>,
     write_pos: usize,
+    /// Fichier dont la suite est lue par blocs une fois `write_buf` vidé.
+    file: Option<FileBody>,
     /// Requête en cours (connue dès la fin des en-têtes).
-    head: Option<Head>,
+    request: Option<Request>,
     keep_alive: bool,
     /// Intérêt actuellement enregistré dans epoll (évite un `epoll_ctl` inutile).
     pub registered: u32,
 }
 
 impl Connection {
-    pub fn new(fd: OwnedFd, peer: SocketAddrV4, local: SocketAddrV4) -> Self {
+    pub fn new(fd: OwnedFd, peer: SocketAddrV4, route: Rc<Route>) -> Self {
         Self {
             fd,
             peer,
-            local,
+            route,
             state: State::ReadingHeaders,
             read_buf: Vec::new(),
             write_buf: Vec::new(),
             write_pos: 0,
-            head: None,
+            file: None,
+            request: None,
             keep_alive: true,
             registered: epoll::NONE,
         }
@@ -107,7 +107,8 @@ impl Connection {
         match socket::recv(&self.fd, &mut buf) {
             Ok(0) => Progress::Close, // le client a fermé
             Ok(n) => {
-                self.read_buf.extend_from_slice(buf.get(..n).unwrap_or_default());
+                self.read_buf
+                    .extend_from_slice(buf.get(..n).unwrap_or_default());
                 self.advance()
             }
             Err(e) if net::is_transient(&e) => Progress::Continue,
@@ -116,25 +117,40 @@ impl Connection {
     }
 
     /// Le socket est inscriptible : **un seul** `send` du reste de la réponse.
+    /// Si le morceau courant est parti, on lit d'abord le bloc suivant du fichier.
     pub fn on_writable(&mut self) -> Progress {
         if self.state != State::Writing {
             return Progress::Continue;
         }
+        if self.write_pos >= self.write_buf.len()
+            && let Some(file) = &mut self.file
+        {
+            if let Err(e) = file.fill(&mut self.write_buf) {
+                // Les en-têtes sont partis : on ne peut plus répondre autre chose.
+                eprintln!("{} : lecture du fichier : {e}", self.peer);
+                return Progress::Close;
+            }
+            self.write_pos = 0;
+            if file.is_done() {
+                self.file = None;
+            }
+        }
+
         let pending = self.write_buf.get(self.write_pos..).unwrap_or_default();
         match socket::send(&self.fd, pending) {
             Ok(n) => self.write_pos += n,
             Err(e) if net::is_transient(&e) => return Progress::Continue,
             Err(_) => return Progress::Close,
         }
-        if self.write_pos < self.write_buf.len() {
-            return Progress::Continue; // le reste au prochain EPOLLOUT
+        if self.write_pos < self.write_buf.len() || self.file.is_some() {
+            return Progress::Continue; // la suite au prochain EPOLLOUT
         }
 
         // Réponse entièrement envoyée.
         if !self.keep_alive {
             return Progress::Close;
         }
-        self.write_buf.clear();
+        self.write_buf = Vec::new();
         self.write_pos = 0;
         self.state = State::ReadingHeaders;
         // Le tampon contient peut-être déjà la requête suivante (pipelining) :
@@ -149,24 +165,35 @@ impl Connection {
             match self.state {
                 State::ReadingHeaders => {
                     let Some(end) = find(&self.read_buf, b"\r\n\r\n") else {
-                        if self.read_buf.len() > MAX_HEADER_SIZE {
-                            return Progress::Close; // étape 3 : 431
+                        if self.read_buf.len() > request::MAX_HEADER_SIZE {
+                            return self.fail(Status::HEADER_FIELDS_TOO_LARGE);
                         }
                         return Progress::Continue;
                     };
-                    let body_start = end + 4;
-                    let Some((head, body_len)) =
-                        self.read_buf.get(..end).and_then(parse_head)
-                    else {
-                        return Progress::Close; // étape 3 : 400
-                    };
-                    if body_len > MAX_BODY_SIZE {
-                        return Progress::Close; // étape 5 : 413
+                    if end > request::MAX_HEADER_SIZE {
+                        return self.fail(Status::HEADER_FIELDS_TOO_LARGE);
                     }
-                    self.keep_alive = head.keep_alive;
-                    self.head = Some(head);
+                    let parsed = self
+                        .read_buf
+                        .get(..end)
+                        .ok_or(Status::BAD_REQUEST)
+                        .and_then(request::parse_head);
+                    let (request, body) = match parsed {
+                        Ok(parsed) => parsed,
+                        Err(status) => return self.fail(status),
+                    };
+                    let body_len = match body {
+                        BodyKind::Length(n) if n > MAX_BODY_SIZE => {
+                            return self.fail(Status::PAYLOAD_TOO_LARGE);
+                        }
+                        BodyKind::Length(n) => n,
+                        // Étape 5 : décodeur chunked.
+                        BodyKind::Chunked => return self.fail(Status::NOT_IMPLEMENTED),
+                    };
+                    self.keep_alive = request.keep_alive();
+                    self.request = Some(request);
                     self.state = State::ReadingBody {
-                        body_start,
+                        body_start: end + 4,
                         body_len,
                     };
                 }
@@ -178,13 +205,30 @@ impl Connection {
                     if self.read_buf.len() < request_end {
                         return Progress::Continue;
                     }
+                    if let Some(request) = &mut self.request {
+                        request.body = self
+                            .read_buf
+                            .get(body_start..request_end)
+                            .unwrap_or_default()
+                            .to_vec();
+                    }
                     // On retire la requête du tampon ; ce qui suit est la requête suivante.
                     self.read_buf.drain(..request_end);
                     self.state = State::Processing;
                 }
                 State::Processing => {
-                    self.build_response();
-                    self.state = State::Writing;
+                    let Some(request) = self.request.take() else {
+                        return self.fail(Status::INTERNAL_SERVER_ERROR);
+                    };
+                    let response = handlers::handle(&request, &self.route);
+                    eprintln!(
+                        "{} \"{} {}\" -> {}",
+                        self.peer,
+                        request.method.as_str(),
+                        request.target,
+                        response.status().code()
+                    );
+                    self.start_response(response);
                     return Progress::Continue;
                 }
                 State::WaitingCgi | State::Writing => return Progress::Continue,
@@ -192,85 +236,26 @@ impl Connection {
         }
     }
 
-    /// Provisoire : répond « Hello » à toute requête (étape 3 : vrais handlers).
-    fn build_response(&mut self) {
-        if let Some(head) = self.head.take() {
-            eprintln!("{} -> {} : {}", self.peer, self.local, head.request_line);
-        }
-        let body = "Hello\n";
-        let connection = if self.keep_alive { "keep-alive" } else { "close" };
-        let response = format!(
-            "HTTP/1.1 200 OK\r\n\
-             Content-Type: text/plain; charset=utf-8\r\n\
-             Content-Length: {}\r\n\
-             Connection: {connection}\r\n\
-             \r\n\
-             {body}",
-            body.len()
-        );
-        self.write_buf = response.into_bytes();
+    /// Requête invalide : page d'erreur puis fermeture (le flux n'est plus fiable).
+    fn fail(&mut self, status: Status) -> Progress {
+        eprintln!("{} requête refusée -> {}", self.peer, status.code());
+        self.keep_alive = false;
+        self.request = None;
+        self.read_buf.clear();
+        self.start_response(error_page::response(status));
+        Progress::Continue
+    }
+
+    fn start_response(&mut self, response: Response) {
+        let (head, file) = response.serialize(self.keep_alive);
+        self.write_buf = head;
         self.write_pos = 0;
+        self.file = file;
+        self.state = State::Writing;
     }
 }
 
 /// Position de la première occurrence de `needle` dans `haystack`.
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-/// Lecture minimale des en-têtes : ligne de requête, `Connection`, `Content-Length`.
-/// Provisoire, remplacé par `http/request.rs` à l'étape 3.
-fn parse_head(raw: &[u8]) -> Option<(Head, usize)> {
-    let text = std::str::from_utf8(raw).ok()?;
-    let mut lines = text.split("\r\n");
-    let request_line = lines.next()?.to_string();
-    // HTTP/1.1 : keep-alive par défaut ; HTTP/1.0 : fermeture par défaut.
-    let mut keep_alive = !request_line.ends_with("HTTP/1.0");
-    let mut content_length = 0;
-
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("content-length") {
-            content_length = value.parse().ok()?;
-        } else if name.eq_ignore_ascii_case("connection") {
-            if value.eq_ignore_ascii_case("close") {
-                keep_alive = false;
-            } else if value.eq_ignore_ascii_case("keep-alive") {
-                keep_alive = true;
-            }
-        }
-    }
-    Some((
-        Head {
-            request_line,
-            keep_alive,
-        },
-        content_length,
-    ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_head_defaults() {
-        let (head, len) = parse_head(b"GET / HTTP/1.1\r\nHost: a").unwrap();
-        assert!(head.keep_alive);
-        assert_eq!(len, 0);
-        let (head, _) = parse_head(b"GET / HTTP/1.0\r\nHost: a").unwrap();
-        assert!(!head.keep_alive);
-    }
-
-    #[test]
-    fn parse_head_headers() {
-        let (head, len) =
-            parse_head(b"POST / HTTP/1.1\r\ncontent-LENGTH: 12\r\nConnection: Close").unwrap();
-        assert!(!head.keep_alive);
-        assert_eq!(len, 12);
-        assert!(parse_head(b"POST / HTTP/1.1\r\nContent-Length: abc").is_none());
-    }
 }
