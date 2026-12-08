@@ -11,9 +11,13 @@ use std::net::SocketAddrV4;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 
+use std::time::Instant;
+
 use super::connection::{Connection, Progress};
+use super::timeout::Sweeper;
 use crate::config::ServerConfig;
 use crate::net::{self, epoll, epoll::Epoll, epoll::Event, socket};
+use crate::session::{SESSION_TTL, Sessions};
 
 /// Nombre max d'événements traités par `epoll_wait`.
 const MAX_EVENTS: usize = 1024;
@@ -34,6 +38,9 @@ pub struct EventLoop {
     connections: HashMap<RawFd, Connection>,
     /// fd d'un pipe CGI -> fd du client propriétaire (rempli à l'étape 7).
     cgi_pipes: HashMap<RawFd, RawFd>,
+    /// Sessions de tous les clients (cookie `session_id`).
+    sessions: Sessions,
+    sweeper: Sweeper,
 }
 
 impl EventLoop {
@@ -72,6 +79,8 @@ impl EventLoop {
             listeners,
             connections: HashMap::new(),
             cgi_pipes: HashMap::new(),
+            sessions: Sessions::new(SESSION_TTL),
+            sweeper: Sweeper::new(Instant::now()),
         })
     }
 
@@ -83,7 +92,19 @@ impl EventLoop {
             for &event in &events {
                 self.dispatch(event);
             }
-            // Étape 8 : balayage des connexions inactives.
+            self.sweep(Instant::now());
+        }
+    }
+
+    /// Au plus une fois par seconde : sessions expirées
+    /// (étape 8 : connexions et CGI inactifs).
+    fn sweep(&mut self, now: Instant) {
+        if !self.sweeper.due(now) {
+            return;
+        }
+        let expired = self.sessions.expire(now);
+        if expired > 0 {
+            eprintln!("{expired} session(s) expirée(s)");
         }
     }
 
@@ -105,9 +126,9 @@ impl EventLoop {
             if event.failed {
                 Progress::Close
             } else if event.writable {
-                conn.on_writable()
+                conn.on_writable(&mut self.sessions)
             } else if event.readable {
-                conn.on_readable()
+                conn.on_readable(&mut self.sessions)
             } else {
                 Progress::Continue
             }

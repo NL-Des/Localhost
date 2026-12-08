@@ -3,6 +3,7 @@
 pub mod autoindex;
 pub mod delete;
 pub mod error_page;
+pub mod session;
 pub mod static_file;
 pub mod upload;
 

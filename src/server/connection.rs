@@ -24,6 +24,7 @@ use crate::http::response::{FileBody, Response};
 use crate::http::router;
 use crate::http::status::Status;
 use crate::net::{self, epoll, socket};
+use crate::session::Sessions;
 
 /// Taille lue par un `recv`.
 const READ_CHUNK: usize = 16 * 1024;
@@ -121,14 +122,16 @@ impl Connection {
     }
 
     /// Le socket est lisible : **un seul** `recv`, puis on fait avancer la machine à états.
-    pub fn on_readable(&mut self) -> Progress {
+    /// `sessions` : table partagée par tout le serveur, utilisée si la requête
+    /// est complète et routée vers une page de session.
+    pub fn on_readable(&mut self, sessions: &mut Sessions) -> Progress {
         let mut buf = [0u8; READ_CHUNK];
         match socket::recv(&self.fd, &mut buf) {
             Ok(0) => Progress::Close, // le client a fermé
             Ok(n) => {
                 self.read_buf
                     .extend_from_slice(buf.get(..n).unwrap_or_default());
-                self.advance()
+                self.advance(sessions)
             }
             Err(e) if net::is_transient(&e) => Progress::Continue,
             Err(_) => Progress::Close,
@@ -137,9 +140,9 @@ impl Connection {
 
     /// Le socket est inscriptible : **un seul** `send` du reste de la réponse.
     /// Si le morceau courant est parti, on lit d'abord le bloc suivant du fichier.
-    pub fn on_writable(&mut self) -> Progress {
+    pub fn on_writable(&mut self, sessions: &mut Sessions) -> Progress {
         if self.state == State::SendingContinue {
-            return self.send_continue();
+            return self.send_continue(sessions);
         }
         if self.state != State::Writing {
             return Progress::Continue;
@@ -177,11 +180,11 @@ impl Connection {
         self.state = State::ReadingHeaders;
         // Le tampon contient peut-être déjà la requête suivante (pipelining) :
         // aucun nouvel EPOLLIN n'arrivera pour elle, on la traite tout de suite.
-        self.advance()
+        self.advance(sessions)
     }
 
     /// Un `send` de `100 Continue` ; une fois parti, on lit le corps.
-    fn send_continue(&mut self) -> Progress {
+    fn send_continue(&mut self, sessions: &mut Sessions) -> Progress {
         let pending = self.write_buf.get(self.write_pos..).unwrap_or_default();
         match socket::send(&self.fd, pending) {
             Ok(n) => self.write_pos += n,
@@ -195,12 +198,12 @@ impl Connection {
         self.write_pos = 0;
         self.state = State::ReadingBody;
         // Une partie du corps est peut-être déjà arrivée.
-        self.advance()
+        self.advance(sessions)
     }
 
     /// Fait avancer la machine à états avec les octets déjà reçus.
     /// Uniquement du calcul en mémoire : aucune E/S réseau ici.
-    fn advance(&mut self) -> Progress {
+    fn advance(&mut self, sessions: &mut Sessions) -> Progress {
         loop {
             match self.state {
                 State::ReadingHeaders => {
@@ -296,7 +299,7 @@ impl Connection {
                     let Some(request) = self.request.take() else {
                         return self.fail(Status::INTERNAL_SERVER_ERROR);
                     };
-                    let response = router::handle(&self.servers, &request);
+                    let response = router::handle(&self.servers, &request, sessions);
                     self.respond(&request, response);
                     return Progress::Continue;
                 }

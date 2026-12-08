@@ -1,5 +1,6 @@
 //! Routage : choix du serveur (virtual host), choix de la route, contrôles
-//! dans l'ordre redirect → méthode (405) → taille du corps (413), puis handler.
+//! dans l'ordre redirect → méthode (405) → taille du corps (413), puis handler
+//! (page de session si `session on`, sinon statique / upload / delete).
 //! Les pages d'erreur personnalisées du serveur choisi sont appliquées ici.
 
 use std::rc::Rc;
@@ -9,6 +10,7 @@ use super::response::Response;
 use super::status::Status;
 use crate::config::{Route, ServerConfig};
 use crate::handlers::{self, error_page};
+use crate::session::Sessions;
 
 /// Contrôles faisables dès la fin des en-têtes, avant de lire le corps.
 /// `Some` = la réponse est déjà connue (route absente, redirect, 405, 413).
@@ -26,13 +28,18 @@ pub fn precheck(
 }
 
 /// Réponse complète à une requête dont le corps a été reçu.
-pub fn handle(servers: &[Rc<ServerConfig>], request: &Request) -> Response {
+pub fn handle(
+    servers: &[Rc<ServerConfig>],
+    request: &Request,
+    sessions: &mut Sessions,
+) -> Response {
     let Some(server) = select_server(servers, request.header("host")) else {
         return error_page::response(Status::INTERNAL_SERVER_ERROR);
     };
     let route = select_route(server, &request.path);
     let response = match (check(server, route, request, request.body.len()), route) {
         (Some(response), _) => response,
+        (None, Some(route)) if route.session => handlers::session::handle(request, sessions),
         (None, Some(route)) => {
             handlers::handle(request, route, relative_path(&route.prefix, &request.path))
         }

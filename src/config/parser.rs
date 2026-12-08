@@ -295,6 +295,7 @@ fn route(
     let mut redirect = None;
     let mut cgi = HashMap::new();
     let mut client_body_size = None;
+    let mut session = None;
 
     for node in children {
         let (line, words) = match node {
@@ -320,19 +321,8 @@ fn route(
             }
             "methods" => set_once(&mut methods, line, name, parse_methods(line, args)?)?,
             "index" => set_once(&mut index, line, name, one(line, name, args)?.to_string())?,
-            "autoindex" => {
-                let on = match one(line, name, args)? {
-                    "on" => true,
-                    "off" => false,
-                    other => {
-                        return Err(diag(
-                            line,
-                            format!("autoindex attend on ou off, pas '{other}'"),
-                        ));
-                    }
-                };
-                set_once(&mut autoindex, line, name, on)?;
-            }
+            "autoindex" => set_once(&mut autoindex, line, name, on_off(line, name, args)?)?,
+            "session" => set_once(&mut session, line, name, on_off(line, name, args)?)?,
             "redirect" => set_once(&mut redirect, line, name, parse_redirect(line, args)?)?,
             "cgi" => {
                 let [ext, interpreter] = args else {
@@ -359,7 +349,8 @@ fn route(
         }
     }
 
-    if root.is_none() && redirect.is_none() {
+    let session = session.unwrap_or(false);
+    if root.is_none() && redirect.is_none() && !session {
         return Err(diag(
             line,
             format!("route '{prefix}' sans 'root' ni 'redirect'"),
@@ -374,7 +365,20 @@ fn route(
         redirect,
         cgi,
         client_body_size,
+        session,
     })
+}
+
+/// `on` / `off` (autoindex, session).
+fn on_off(line: usize, name: &str, args: &[String]) -> Result<bool, Diagnostic> {
+    match one(line, name, args)? {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        other => Err(diag(
+            line,
+            format!("{name} attend on ou off, pas '{other}'"),
+        )),
+    }
 }
 
 /// Préfixe normalisé (`/a//b/` → `/a/b`). Doit commencer par `/`.
@@ -605,6 +609,7 @@ mod tests {
             }
             route /ancien { redirect 302 /nouveau }
             route /cgi-bin { root ./cgi-bin; cgi .py /usr/bin/python3 }
+            route /session { session on }
         }");
         let [s] = parsed.servers.as_slice() else {
             panic!()
@@ -613,7 +618,8 @@ mod tests {
         assert_eq!(s.server_names, vec!["monsite.local"]);
         assert_eq!(s.client_body_size, 10 << 20);
         assert_eq!(s.error_pages.len(), 2);
-        assert_eq!(s.routes.len(), 4);
+        assert_eq!(s.routes.len(), 5);
+        assert!(s.routes[4].session);
         let upload = &s.routes[1];
         assert_eq!(upload.prefix, "/upload");
         assert_eq!(
@@ -642,6 +648,7 @@ mod tests {
         let r = &s.routes[0];
         assert_eq!(r.methods, vec![Method::Get]);
         assert!(!r.autoindex);
+        assert!(!r.session);
         assert!(r.index.is_none());
     }
 

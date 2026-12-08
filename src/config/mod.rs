@@ -60,6 +60,9 @@ pub struct Route {
     pub cgi: HashMap<String, PathBuf>,
     /// Remplace la valeur du serveur pour cette route.
     pub client_body_size: Option<usize>,
+    /// `session on` : la route sert la page de démonstration des sessions
+    /// (compteur de visites lié au cookie `session_id`).
+    pub session: bool,
 }
 
 #[derive(Debug, Clone)]

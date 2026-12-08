@@ -44,6 +44,22 @@ pub fn ignore_sigpipe() -> io::Result<()> {
     }
 }
 
+/// Remplit `buf` d'octets aléatoires du noyau (`getrandom`, même source que
+/// `/dev/urandom`). Pas de descripteur, donc rien à faire passer par epoll.
+pub fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
+    let mut filled = 0;
+    while let Some(rest) = buf.get_mut(filled..).filter(|r| !r.is_empty()) {
+        // SAFETY : `rest` est une tranche valide de `rest.len()` octets inscriptibles.
+        let ret = unsafe { libc::getrandom(rest.as_mut_ptr().cast(), rest.len(), 0) };
+        match cvt_size(ret) {
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// EAGAIN / EWOULDBLOCK / EINTR : « rien à faire pour l'instant », pas une vraie erreur.
 pub fn is_transient(e: &io::Error) -> bool {
     matches!(
