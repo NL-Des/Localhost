@@ -455,6 +455,11 @@ impl Connection {
             request.target,
             response.status().code()
         );
+        let response = if request.method == request::Method::Head {
+            response.omit_body()
+        } else {
+            response
+        };
         self.start_response(response);
     }
 

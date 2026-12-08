@@ -26,6 +26,8 @@ pub struct Response {
     body: Body,
     /// Page d'erreur générée par défaut : remplaçable par une page `error_page`.
     default_page: bool,
+    /// Réponse à une requête HEAD : en-têtes seuls (RFC 9110 §9.3.2).
+    omit_body: bool,
 }
 
 /// Reste d'un fichier à envoyer après les en-têtes.
@@ -62,6 +64,7 @@ impl Response {
             content_type: None,
             body: Body::Bytes(Vec::new()),
             default_page: false,
+            omit_body: false,
         }
     }
 
@@ -85,6 +88,12 @@ impl Response {
     pub fn file(mut self, file: File, len: u64, content_type: &str) -> Self {
         self.content_type = Some(content_type.to_string());
         self.body = Body::File { file, len };
+        self
+    }
+
+    /// Réponse à HEAD : `Content-Length` annoncé, mais aucun octet de corps.
+    pub fn omit_body(mut self) -> Self {
+        self.omit_body = true;
         self
     }
 
@@ -133,7 +142,7 @@ impl Response {
         head.push_str("\r\n");
 
         let mut out = head.into_bytes();
-        if self.status.has_no_body() {
+        if self.status.has_no_body() || self.omit_body {
             return (out, None);
         }
         out.extend_from_slice(&bytes);
@@ -205,6 +214,18 @@ mod tests {
         assert!(text.contains("\r\nConnection: close\r\n"));
         assert!(text.contains("\r\nContent-Type: text/plain\r\n"));
         assert!(text.ends_with("\r\n\r\nabc"));
+        assert!(file.is_none());
+    }
+
+    #[test]
+    fn head_keeps_length_without_body() {
+        let (out, file) = Response::new(Status::OK)
+            .body(b"abc".to_vec(), "text/plain")
+            .omit_body()
+            .serialize(true);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("\r\nContent-Length: 3\r\n"));
+        assert!(text.ends_with("\r\n\r\n"));
         assert!(file.is_none());
     }
 

@@ -76,6 +76,21 @@ pub fn accept(listener: &OwnedFd) -> io::Result<(OwnedFd, SocketAddrV4)> {
             libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
         )
     })?);
+    // TCP_NODELAY : une réponse fichier part en plusieurs `send` (en-têtes, puis
+    // blocs). Avec l'algorithme de Nagle, le dernier petit segment attendrait
+    // l'ACK retardé du client (~40 ms) et chaque requête keep-alive en pâtirait.
+    // Échec sans conséquence grave : on garde la connexion.
+    let one: libc::c_int = 1;
+    // SAFETY : on passe un pointeur vers un c_int valide et sa taille exacte.
+    let _ = cvt(unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            (&raw const one).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    });
     let peer = SocketAddrV4::new(
         Ipv4Addr::from(u32::from_be(sockaddr.sin_addr.s_addr)),
         u16::from_be(sockaddr.sin_port),

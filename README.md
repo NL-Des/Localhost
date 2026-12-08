@@ -172,6 +172,31 @@ Le serveur doit tenir une disponibilité d'au moins 99,5 % sous `siege` et être
 
 **Attention :** n'utilise `siege` que sur ton propre serveur. Le lancer sur un site sans autorisation revient à une attaque par déni de service.
 
+### Lancer les tests du projet
+
+```sh
+cargo build --release
+cargo test                              # tests unitaires (parseurs, config, routage…)
+python3 tests/test_server.py            # suite de bout en bout, ~15 s
+python3 tests/test_server.py --fast     # sans les tests qui attendent un timeout
+python3 tests/test_server.py cgi corps  # seulement certaines catégories
+python3 tests/load_test.py              # charge façon siege -b + fuites de fd/mémoire
+python3 tests/load_test.py --close      # une connexion TCP par requête
+```
+
+`tests/test_server.py` démarre le serveur avec `tests/test.conf` (ports 18080 et 18081, site dans `tests/www/`, uploads dans `tests/tmp/`). Il envoie de vraies requêtes sur des sockets, y compris des requêtes volontairement invalides, et affiche PASS ou FAIL par cas. À la fin, il vérifie que le serveur tourne encore et qu'aucun descripteur n'a fui. Il n'a besoin que de la bibliothèque standard de Python.
+
+`tests/load_test.py` envoie des requêtes en boucle depuis N clients pendant T secondes. Il relève chaque seconde le nombre de fd et la RSS du serveur. À la fin, il affiche la disponibilité (objectif ≥ 99,5 %) et le nombre de connexions restées en `CLOSE_WAIT`. Pour viser un serveur déjà lancé : `--pid $(pidof localhost) --port 8080`.
+
+Avec les outils de l'audit :
+
+```sh
+siege -b -t30S http://127.0.0.1:8080/
+watch -n1 "ls /proc/$(pidof localhost)/fd | wc -l; ps -o rss= -p $(pidof localhost)"
+valgrind --leak-check=full ./target/debug/localhost config/default.conf
+ss -tanp | grep 8080                    # pas de CLOSE_WAIT après le siege
+```
+
 ## Architecture suggérée
 
 Un module par responsabilité garde le code lisible et isole les appels `unsafe` dans `net/`.
