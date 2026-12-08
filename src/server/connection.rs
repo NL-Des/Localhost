@@ -1,10 +1,13 @@
 //! `Connection` et sa machine à états :
 //!
 //! ```text
-//! ReadingHeaders -> ReadingBody -> Processing -> (WaitingCgi) -> Writing
-//!        ^                                                          |
-//!        +------------------- keep-alive ---------------------------+   sinon : fermeture
+//! ReadingHeaders -> (SendingContinue) -> ReadingBody -> Processing -> (WaitingCgi) -> Writing
+//!        ^                                                                                 |
+//!        +------------------------------ keep-alive ---------------------------------------+
 //! ```
+//!
+//! (sinon : fermeture). `SendingContinue` n'existe que si le client a envoyé
+//! `Expect: 100-continue` : il attend notre feu vert avant d'envoyer le corps.
 //!
 //! Une `Connection` ne connaît pas epoll : elle fait **une** E/S quand la boucle
 //! le lui demande (`on_readable` / `on_writable`) et dit ce qu'elle attend
@@ -15,7 +18,8 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 
 use crate::config::ServerConfig;
-use crate::http::request::{self, BodyKind, Request};
+use crate::http::chunked::ChunkedDecoder;
+use crate::http::request::{self, BodyKind, Request, Version};
 use crate::http::response::{FileBody, Response};
 use crate::http::router;
 use crate::http::status::Status;
@@ -28,8 +32,10 @@ const READ_CHUNK: usize = 16 * 1024;
 pub enum State {
     /// On attend la fin des en-têtes (`\r\n\r\n`).
     ReadingHeaders,
-    /// En-têtes reçus ; on attend `body_len` octets à partir de `body_start`.
-    ReadingBody { body_start: usize, body_len: usize },
+    /// Envoi de `HTTP/1.1 100 Continue` avant de lire le corps.
+    SendingContinue,
+    /// En-têtes reçus et retirés du tampon ; lecture du corps selon `BodyReader`.
+    ReadingBody,
     /// Requête complète : on construit la réponse (aucune E/S réseau).
     Processing,
     /// Un script CGI tourne pour cette connexion.
@@ -38,6 +44,18 @@ pub enum State {
     /// Réponse prête : on l'envoie par morceaux, un `send` par réveil.
     Writing,
 }
+
+/// Comment le corps en cours de lecture est délimité.
+#[derive(Debug)]
+enum BodyReader {
+    /// Exactement N octets (`Content-Length`).
+    Length(usize),
+    /// `Transfer-Encoding: chunked`, décodé au fil de l'eau dans `request.body`.
+    Chunked(ChunkedDecoder),
+}
+
+/// Réponse intermédiaire à `Expect: 100-continue`.
+const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
 /// Ce que la boucle doit faire après un événement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +82,7 @@ pub struct Connection {
     file: Option<FileBody>,
     /// Requête en cours (connue dès la fin des en-têtes).
     request: Option<Request>,
+    body_reader: BodyReader,
     keep_alive: bool,
     /// Intérêt actuellement enregistré dans epoll (évite un `epoll_ctl` inutile).
     pub registered: u32,
@@ -81,6 +100,7 @@ impl Connection {
             write_pos: 0,
             file: None,
             request: None,
+            body_reader: BodyReader::Length(0),
             keep_alive: true,
             registered: epoll::NONE,
         }
@@ -94,8 +114,8 @@ impl Connection {
     /// réponse est prête : sinon epoll réveillerait la boucle en permanence.
     pub fn interest(&self) -> u32 {
         match self.state {
-            State::ReadingHeaders | State::ReadingBody { .. } => epoll::READ,
-            State::Writing => epoll::WRITE,
+            State::ReadingHeaders | State::ReadingBody => epoll::READ,
+            State::SendingContinue | State::Writing => epoll::WRITE,
             State::Processing | State::WaitingCgi => epoll::NONE,
         }
     }
@@ -118,6 +138,9 @@ impl Connection {
     /// Le socket est inscriptible : **un seul** `send` du reste de la réponse.
     /// Si le morceau courant est parti, on lit d'abord le bloc suivant du fichier.
     pub fn on_writable(&mut self) -> Progress {
+        if self.state == State::SendingContinue {
+            return self.send_continue();
+        }
         if self.state != State::Writing {
             return Progress::Continue;
         }
@@ -157,6 +180,24 @@ impl Connection {
         self.advance()
     }
 
+    /// Un `send` de `100 Continue` ; une fois parti, on lit le corps.
+    fn send_continue(&mut self) -> Progress {
+        let pending = self.write_buf.get(self.write_pos..).unwrap_or_default();
+        match socket::send(&self.fd, pending) {
+            Ok(n) => self.write_pos += n,
+            Err(e) if net::is_transient(&e) => return Progress::Continue,
+            Err(_) => return Progress::Close,
+        }
+        if self.write_pos < self.write_buf.len() {
+            return Progress::Continue;
+        }
+        self.write_buf = Vec::new();
+        self.write_pos = 0;
+        self.state = State::ReadingBody;
+        // Une partie du corps est peut-être déjà arrivée.
+        self.advance()
+    }
+
     /// Fait avancer la machine à états avec les octets déjà reçus.
     /// Uniquement du calcul en mémoire : aucune E/S réseau ici.
     fn advance(&mut self) -> Progress {
@@ -181,16 +222,17 @@ impl Connection {
                         Ok(parsed) => parsed,
                         Err(status) => return self.fail(status),
                     };
-                    let body_len = match body {
+                    // Taille annoncée ; en chunked elle est inconnue, la limite
+                    // est alors vérifiée au fil du décodage.
+                    let announced = match body {
                         BodyKind::Length(n) => n,
-                        // Étape 5 : décodeur chunked.
-                        BodyKind::Chunked => return self.fail(Status::NOT_IMPLEMENTED),
+                        BodyKind::Chunked => 0,
                     };
                     self.keep_alive = request.keep_alive();
 
                     // Route absente, redirect, 405 ou 413 : réponse sans lire le corps.
-                    if let Some(response) = router::precheck(&self.servers, &request, body_len) {
-                        if body_len == 0 {
+                    if let Some(response) = router::precheck(&self.servers, &request, announced) {
+                        if body == BodyKind::Length(0) {
                             self.read_buf.drain(..end + 4);
                         } else {
                             // Corps non lu : le flux n'est plus synchronisé, on fermera.
@@ -200,29 +242,54 @@ impl Connection {
                         self.respond(&request, response);
                         return Progress::Continue;
                     }
-                    self.request = Some(request);
-                    self.state = State::ReadingBody {
-                        body_start: end + 4,
-                        body_len,
+
+                    // En-têtes consommés : le tampon commence au corps.
+                    self.read_buf.drain(..end + 4);
+                    self.body_reader = match body {
+                        BodyKind::Length(n) => BodyReader::Length(n),
+                        BodyKind::Chunked => BodyReader::Chunked(ChunkedDecoder::new(
+                            router::body_limit(&self.servers, &request),
+                        )),
                     };
-                }
-                State::ReadingBody {
-                    body_start,
-                    body_len,
-                } => {
-                    let request_end = body_start + body_len;
-                    if self.read_buf.len() < request_end {
+                    let expects_body = body != BodyKind::Length(0);
+                    let wants_continue = expects_continue(&request);
+                    self.request = Some(request);
+
+                    // Le client attend `100 Continue` avant d'envoyer le corps
+                    // (curl le fait au-delà de 1 Ko) : on le lui donne.
+                    if expects_body && wants_continue && self.read_buf.is_empty() {
+                        self.write_buf = CONTINUE.to_vec();
+                        self.write_pos = 0;
+                        self.state = State::SendingContinue;
                         return Progress::Continue;
                     }
-                    if let Some(request) = &mut self.request {
-                        request.body = self
-                            .read_buf
-                            .get(body_start..request_end)
-                            .unwrap_or_default()
-                            .to_vec();
+                    self.state = State::ReadingBody;
+                }
+                State::ReadingBody => {
+                    let Some(request) = self.request.as_mut() else {
+                        return self.fail(Status::INTERNAL_SERVER_ERROR);
+                    };
+                    match &mut self.body_reader {
+                        BodyReader::Length(len) => {
+                            let len = *len;
+                            if self.read_buf.len() < len {
+                                return Progress::Continue;
+                            }
+                            // Ce qui suit le corps est la requête suivante (pipelining).
+                            request.body = self.read_buf.drain(..len).collect();
+                        }
+                        BodyReader::Chunked(decoder) => {
+                            match decoder.feed(&self.read_buf, &mut request.body) {
+                                Ok(used) => {
+                                    self.read_buf.drain(..used);
+                                }
+                                Err(status) => return self.fail(status),
+                            }
+                            if !decoder.is_done() {
+                                return Progress::Continue;
+                            }
+                        }
                     }
-                    // On retire la requête du tampon ; ce qui suit est la requête suivante.
-                    self.read_buf.drain(..request_end);
                     self.state = State::Processing;
                 }
                 State::Processing => {
@@ -233,18 +300,28 @@ impl Connection {
                     self.respond(&request, response);
                     return Progress::Continue;
                 }
-                State::WaitingCgi | State::Writing => return Progress::Continue,
+                State::SendingContinue | State::WaitingCgi | State::Writing => {
+                    return Progress::Continue;
+                }
             }
         }
     }
 
     /// Requête invalide : page d'erreur puis fermeture (le flux n'est plus fiable).
+    /// Si les en-têtes étaient lus, la page d'erreur est celle du serveur choisi.
     fn fail(&mut self, status: Status) -> Progress {
-        eprintln!("{} requête refusée -> {}", self.peer, status.code());
         self.keep_alive = false;
-        self.request = None;
         self.read_buf.clear();
-        self.start_response(router::error(&self.servers, status));
+        match self.request.take() {
+            Some(request) => {
+                let response = router::error_for(&self.servers, &request, status);
+                self.respond(&request, response);
+            }
+            None => {
+                eprintln!("{} requête refusée -> {}", self.peer, status.code());
+                self.start_response(router::error(&self.servers, status));
+            }
+        }
         Progress::Continue
     }
 
@@ -267,6 +344,14 @@ impl Connection {
         self.file = file;
         self.state = State::Writing;
     }
+}
+
+/// `Expect: 100-continue` (HTTP/1.1 seulement).
+fn expects_continue(request: &Request) -> bool {
+    request.version == Version::Http11
+        && request
+            .header("expect")
+            .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
 }
 
 /// Position de la première occurrence de `needle` dans `haystack`.

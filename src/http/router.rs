@@ -42,6 +42,26 @@ pub fn handle(servers: &[Rc<ServerConfig>], request: &Request) -> Response {
     error_page::customize(response, &server.error_pages)
 }
 
+/// Taille max du corps pour cette requête (`client_body_size` de la route,
+/// sinon du serveur). Sert au décodage chunked, dont la taille n'est pas annoncée.
+pub fn body_limit(servers: &[Rc<ServerConfig>], request: &Request) -> usize {
+    let Some(server) = select_server(servers, request.header("host")) else {
+        return 0;
+    };
+    select_route(server, &request.path)
+        .and_then(|r| r.client_body_size)
+        .unwrap_or(server.client_body_size)
+}
+
+/// Erreur détectée pendant la lecture du corps : pages du serveur choisi par `Host`.
+pub fn error_for(servers: &[Rc<ServerConfig>], request: &Request, status: Status) -> Response {
+    let response = error_page::response(status);
+    match select_server(servers, request.header("host")) {
+        Some(server) => error_page::customize(response, &server.error_pages),
+        None => response,
+    }
+}
+
 /// Erreur détectée avant de connaître la requête (parsing) : pages du serveur par défaut.
 pub fn error(servers: &[Rc<ServerConfig>], status: Status) -> Response {
     let response = error_page::response(status);

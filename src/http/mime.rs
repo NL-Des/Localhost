@@ -41,9 +41,41 @@ pub fn from_path(path: &Path) -> &'static str {
     }
 }
 
+/// `Content-Type` d'un corps reçu → extension pour un fichier sans nom (`bin` par défaut).
+pub fn extension_for(content_type: &str) -> &'static str {
+    let mime = content_type.split(';').next().unwrap_or_default().trim();
+    match mime.to_ascii_lowercase().as_str() {
+        "text/html" => "html",
+        "text/css" => "css",
+        "text/javascript" | "application/javascript" => "js",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        "application/xml" | "text/xml" => "xml",
+        "application/json" => "json",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "application/gzip" => "gz",
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/svg+xml" => "svg",
+        "image/webp" => "webp",
+        "audio/mpeg" => "mp3",
+        "video/mp4" => "mp4",
+        _ => "bin",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extensions() {
+        assert_eq!(extension_for("text/plain; charset=utf-8"), "txt");
+        assert_eq!(extension_for("IMAGE/PNG"), "png");
+        assert_eq!(extension_for("application/x-www-form-urlencoded"), "bin");
+    }
 
     #[test]
     fn known_and_unknown() {

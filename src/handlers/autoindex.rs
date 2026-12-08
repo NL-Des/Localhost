@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::http::response::Response;
+use crate::http::{self, response::Response};
 use crate::http::status::Status;
 
 /// `url_path` se termine par `/` ; `dir` est le dossier correspondant sur le disque.
@@ -36,7 +36,7 @@ pub fn listing(url_path: &str, dir: &Path) -> io::Result<Response> {
         let _ = writeln!(
             html,
             "<li><a href=\"{}{slash}\">{}{slash}</a></li>",
-            percent_encode(name),
+            http::percent_encode(name),
             html_escape(name)
         );
     }
@@ -45,7 +45,7 @@ pub fn listing(url_path: &str, dir: &Path) -> io::Result<Response> {
     Ok(Response::new(Status::OK).body(html.into_bytes(), "text/html; charset=utf-8"))
 }
 
-fn html_escape(s: &str) -> String {
+pub fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -60,18 +60,6 @@ fn html_escape(s: &str) -> String {
     out
 }
 
-/// Encode un nom de fichier pour un lien relatif (tout sauf les caractères non réservés).
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            out.push(char::from(b));
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
 
 #[cfg(test)]
 mod tests {
@@ -80,6 +68,5 @@ mod tests {
     #[test]
     fn escaping() {
         assert_eq!(html_escape("<a & \"b\">"), "&lt;a &amp; &quot;b&quot;&gt;");
-        assert_eq!(percent_encode("a b?é.txt"), "a%20b%3F%C3%A9.txt");
     }
 }

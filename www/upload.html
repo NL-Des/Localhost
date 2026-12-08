@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <title>Upload — localhost</title>
+</head>
+<body>
+  <h1>Envoyer un fichier</h1>
+  <form action="/upload/" method="post" enctype="multipart/form-data">
+    <p><input type="file" name="file" multiple required></p>
+    <p><button type="submit">Envoyer (POST multipart)</button></p>
+  </form>
+  <p>Limite de la route <code>/upload</code> : 1 Mo (au-delà : 413).</p>
+  <p><a href="/upload/">Voir les fichiers envoyés</a></p>
+
+  <h2>Supprimer un fichier</h2>
+  <form id="delete">
+    <p>
+      <input type="text" name="name" placeholder="nom du fichier" required>
+      <button type="submit">Supprimer (DELETE)</button>
+    </p>
+  </form>
+  <p id="result"></p>
+
+  <script>
+    // Un formulaire HTML ne sait envoyer que GET et POST : DELETE passe par fetch.
+    document.getElementById("delete").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = e.target.name.value;
+      const res = await fetch("/upload/" + encodeURIComponent(name), { method: "DELETE" });
+      document.getElementById("result").textContent =
+        `DELETE /upload/${name} -> ${res.status} ${res.statusText}`;
+    });
+  </script>
+</body>
+</html>

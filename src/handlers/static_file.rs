@@ -1,9 +1,9 @@
 //! GET d'un fichier ou d'un dossier (index, autoindex, redirection `/`).
 
 use std::fs::{self, File};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use super::{autoindex, error_page};
+use super::{autoindex, error_page, inside_root, resolve};
 use crate::config::Route;
 use crate::http::mime;
 use crate::http::request::Request;
@@ -64,18 +64,5 @@ fn send_file(path: &Path) -> Response {
     match opened {
         Ok((file, len)) => Response::new(Status::OK).file(file, len, mime::from_path(path)),
         Err(e) => error_page::response(error_page::status_for_io(&e)),
-    }
-}
-
-/// `root` + chemin relatif à la route (normalisé, donc sans `..`).
-fn resolve(root: &Path, url_path: &str) -> PathBuf {
-    root.join(url_path.trim_start_matches('/'))
-}
-
-/// Vrai si `path`, liens symboliques résolus, reste sous `root`.
-fn inside_root(root: &Path, path: &Path) -> bool {
-    match (fs::canonicalize(root), fs::canonicalize(path)) {
-        (Ok(root), Ok(path)) => path.starts_with(root),
-        _ => false,
     }
 }
