@@ -8,6 +8,96 @@ Le but est d'écrire en Rust, sans framework, un serveur web comparable à une v
 
 Le projet couvre ce qui se passe côté serveur quand on tape une URL.
 
+## Utilisation
+
+### Compiler et lancer
+
+Il faut Rust (édition 2024) et, pour le CGI, `python3` et `/bin/sh`.
+
+```sh
+cargo build --release
+./target/release/localhost                       # lit config/default.conf
+./target/release/localhost chemin/vers/autre.conf
+```
+
+Le serveur affiche les adresses ouvertes, puis une ligne par requête sur stderr (`127.0.0.1:53252 POST /cgi-bin/form.py -> 200 (34.1 ms)`). `Ctrl+C` l'arrête proprement : il tue les scripts CGI en cours et ferme toutes les connexions.
+
+Une configuration invalide produit un message avec le numéro de ligne, jamais un plantage :
+
+```
+$ ./target/release/localhost config/invalid/missing_brace.conf
+localhost : config/invalid/missing_brace.conf:1: bloc jamais fermé : '}' manquante
+```
+
+Une erreur de syntaxe arrête le programme (code 1). Un bloc `server` invalide est seulement écarté, et les autres démarrent (`config/invalid/one_bad_server.conf`).
+
+### La démonstration de `config/default.conf`
+
+| Adresse | Ce qu'elle montre |
+| --- | --- |
+| `http://127.0.0.1:8080/` | site statique complet (HTML, CSS, images) servi par `monsite.local` |
+| `http://127.0.0.1:8081/` | le même serveur sur un second port |
+| `curl -H "Host: autre.local" http://127.0.0.1:8080/` | virtual host : autre site sur le même port |
+| `http://127.0.0.1:8082/` | `autre.local` seul sur un troisième port |
+| `/pages` | 301 vers `/pages/`, qui sert `index.html` |
+| `/docs/` et `/prive/` | même dossier : autoindex activé, puis désactivé (403) |
+| `/nexiste` | page 404 personnalisée (`www/errors/`) |
+| `/ancien`, `/temporaire`, `/rfc` | redirections 301, 302, et 302 vers un site externe |
+| `/upload.html` | formulaire d'upload multipart et suppression (DELETE) |
+| `/upload/` | fichiers envoyés (GET, POST, DELETE, 1 Mo maximum) |
+| `/petit/` | POST limité à 100 octets : au-delà, 413 |
+| `/session` | compteur de visites lié au cookie `session_id` |
+| `/cgi-bin/hello.py?name=Ada` | CGI Python avec query string |
+| `/cgi-bin/form.py` | CGI qui lit le corps d'un POST (chunked ou non) |
+| `/cgi-bin/hello.sh` | second interpréteur (`/bin/sh`) |
+| `/cgi-bin/crash.py`, `/cgi-bin/loop.py` | script en erreur (500), script infini (504 après 10 s) |
+
+Quelques commandes pour l'audit :
+
+```sh
+curl -v -X POST -d x http://127.0.0.1:8080/                          # 405 + Allow: GET
+curl -v -F file=@www/images/degrade.jpg http://127.0.0.1:8080/upload/  # 201 + Location
+curl -s http://127.0.0.1:8080/upload/degrade.jpg | cmp - www/images/degrade.jpg
+curl -v -X DELETE http://127.0.0.1:8080/upload/degrade.jpg            # 204
+curl -v -H "Transfer-Encoding: chunked" --data-binary @README.md http://127.0.0.1:8080/cgi-bin/form.py
+curl -c /tmp/jar -b /tmp/jar http://127.0.0.1:8080/session            # deux fois : le compteur augmente
+curl -v --path-as-is http://127.0.0.1:8080/../../etc/passwd           # 403
+```
+
+### Syntaxe du fichier de configuration
+
+Une directive par ligne (ou terminée par `;`). `#` commence un commentaire.
+
+```
+server {
+    host 127.0.0.1                  # défaut : 127.0.0.1
+    ports 8080 8081                 # obligatoire, 1 à 65535
+    server_name monsite.local       # facultatif, plusieurs noms possibles
+    error_page 404 ./www/errors/404.html
+    error_page 500 502 504 ./www/errors/500.html
+    client_body_size 10M            # octets, ou suffixe K, M, G ; défaut : 1M
+
+    route /chemin {
+        root ./www                  # dossier servi : /chemin/a.html -> ./www/a.html
+        methods GET POST DELETE     # défaut : GET ; autre méthode -> 405
+        index index.html            # fichier servi pour une URL de dossier
+        autoindex on                # listing si pas d'index ; défaut : off
+        client_body_size 100        # remplace la valeur du serveur pour cette route
+        cgi .py /usr/bin/python3    # extension -> interpréteur (plusieurs lignes possibles)
+    }
+    route /ancien { redirect 301 /nouveau }   # code facultatif : 301 par défaut
+    route /session { session on }             # page de démonstration des sessions
+}
+```
+
+Une route sans `root` doit avoir un `redirect` ou `session on`. La route choisie est celle au préfixe le plus long, coupé sur une frontière de segment : `/up` ne capte pas `/upload`.
+
+Plusieurs blocs `server` peuvent partager un `host:port` s'ils ont des `server_name` différents. L'en-tête `Host` choisit alors le serveur, et le premier déclaré répond par défaut. Le même port dans un bloc, ou deux blocs identiques sur un `host:port` (même nom, ou tous deux sans nom), constituent un conflit : le second bloc est ignoré avec un message.
+
+### Les tests
+
+Voir [Lancer les tests du projet](#lancer-les-tests-du-projet) plus bas. Les réponses préparées pour les questions de l'audit sont dans [AUDIT.md](AUDIT.md).
+
 ## Les contraintes techniques
 
 Le serveur s'écrit en Rust, avec `libc` pour les appels système et aucune bibliothèque serveur.
@@ -197,23 +287,29 @@ valgrind --leak-check=full ./target/debug/localhost config/default.conf
 ss -tanp | grep 8080                    # pas de CLOSE_WAIT après le siege
 ```
 
-## Architecture suggérée
+## Architecture
 
-Un module par responsabilité garde le code lisible et isole les appels `unsafe` dans `net/`.
+Un module par responsabilité garde le code lisible. Les appels `unsafe` à `libc` sont isolés dans `net/` et `cgi/`.
 
 ```
 src/
-├── main.rs          // lit la config, lance la boucle
-├── config/          // parseur du fichier de configuration
-├── net/             // wrappers sûrs autour de libc : socket, epoll
+├── main.rs          // lit la config, ignore SIGPIPE, lance la boucle
+├── config/          // lexer + parseur du fichier de configuration, validation
+├── net/             // wrappers sûrs autour de libc : socket, epoll, signaux
 ├── server/          // boucle d'événements, table fd -> Connection, timeouts
 ├── http/
-│   ├── request.rs   // parsing incrémental (en-têtes, chunked, multipart)
-│   ├── response.rs  // construction des réponses, codes de statut
+│   ├── request.rs   // parsing incrémental (ligne, en-têtes, corps)
+│   ├── chunked.rs   // décodeur Transfer-Encoding: chunked
+│   ├── multipart.rs // découpage multipart/form-data
+│   ├── response.rs  // construction des réponses
 │   └── router.rs    // choix du serveur et de la route, méthodes, redirections
-├── handlers/        // fichiers statiques, autoindex, upload, delete
-├── cgi/             // fork/execve/pipes
-└── session.rs       // cookies et sessions
+├── handlers/        // fichiers statiques, autoindex, upload, delete, erreurs, session
+├── cgi/             // fork/execve/pipes, analyse de la sortie du script
+└── session.rs       // table session_id -> données
+www/                 // site de démonstration
+cgi-bin/             // scripts CGI d'exemple
+config/              // default.conf + configurations invalides
+tests/               // suite de bout en bout et test de charge
 ```
 
 ## Ordre conseillé

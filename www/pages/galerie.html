@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Galerie — localhost</title>
+  <link rel="icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <img src="/images/logo.svg" alt="">
+    <a class="nom" href="/">localhost</a>
+    <nav>
+      <a href="/pages/fonctionnement.html">Fonctionnement</a>
+      <a href="/pages/galerie.html">Galerie</a>
+      <a href="/upload.html">Upload</a>
+      <a href="/session">Session</a>
+      <a href="/cgi-bin/hello.py">CGI</a>
+    </nav>
+  </header>
+
+  <main>
+    <h1>Galerie</h1>
+    <p>Chaque image est servie avec son <code>Content-Type</code> : vérifiez-le dans
+      l'onglet Réseau des outils de développement.</p>
+
+    <div class="grille">
+      <figure class="carte">
+        <img src="/images/degrade.jpg" alt="Dégradé bleu et violet avec des cercles" width="640" height="360">
+        <figcaption><code>image/jpeg</code></figcaption>
+      </figure>
+      <figure class="carte">
+        <img src="/images/boucle.png" alt="Schéma de la boucle d'événements" width="720" height="260">
+        <figcaption><code>image/png</code></figcaption>
+      </figure>
+      <figure class="carte">
+        <img src="/images/logo.svg" alt="Logo du serveur" width="120" height="120">
+        <figcaption><code>image/svg+xml</code></figcaption>
+      </figure>
+      <figure class="carte">
+        <img src="/images/point.gif" alt="Disque bleu" width="64" height="64">
+        <figcaption><code>image/gif</code></figcaption>
+      </figure>
+    </div>
+
+    <p><a href="/">Retour à l'accueil</a></p>
+  </main>
+</body>
+</html>

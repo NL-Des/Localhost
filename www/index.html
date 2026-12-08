@@ -1,8 +1,88 @@
 <!DOCTYPE html>
 <html lang="fr">
-<head><meta charset="utf-8"><title>localhost</title></head>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>localhost — accueil</title>
+  <link rel="icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/style.css">
+</head>
 <body>
-  <h1>localhost</h1>
-  <p>Le serveur fonctionne.</p>
+  <header>
+    <img src="/images/logo.svg" alt="">
+    <a class="nom" href="/">localhost</a>
+    <nav>
+      <a href="/pages/fonctionnement.html">Fonctionnement</a>
+      <a href="/pages/galerie.html">Galerie</a>
+      <a href="/upload.html">Upload</a>
+      <a href="/session">Session</a>
+      <a href="/cgi-bin/hello.py">CGI</a>
+    </nav>
+  </header>
+
+  <main>
+    <h1>Un serveur HTTP en Rust</h1>
+    <p>Un seul thread, une seule boucle <code>epoll</code>, aucune bibliothèque
+      serveur. Chaque lien ci-dessous montre une fonctionnalité demandée par l'audit.</p>
+
+    <div class="grille">
+      <section class="carte">
+        <h2>Fichiers statiques</h2>
+        <ul>
+          <li><a href="/pages/galerie.html">Images PNG, JPEG, GIF, SVG</a></li>
+          <li><a href="/style.css">Feuille de style</a> (<code>text/css</code>)</li>
+          <li><a href="/pages">/pages</a> → 301 vers <code>/pages/</code> et son index</li>
+        </ul>
+      </section>
+
+      <section class="carte">
+        <h2>Listing de dossier</h2>
+        <ul>
+          <li><a href="/docs/">/docs/</a> : autoindex activé</li>
+          <li><a href="/prive/">/prive/</a> : même dossier, autoindex désactivé → 403</li>
+        </ul>
+      </section>
+
+      <section class="carte">
+        <h2>Erreurs</h2>
+        <ul>
+          <li><a href="/nexiste/pas">Page absente</a> → 404 personnalisée</li>
+          <li><a href="/cgi-bin/crash.py">Script qui plante</a> → 500</li>
+          <li><a href="/cgi-bin/loop.py">Script infini</a> → 504 après le délai</li>
+        </ul>
+      </section>
+
+      <section class="carte">
+        <h2>Redirections</h2>
+        <ul>
+          <li><a href="/ancien">/ancien</a> → 301 vers l'accueil</li>
+          <li><a href="/temporaire">/temporaire</a> → 302</li>
+          <li><a href="/rfc">/rfc</a> → 302 vers la RFC 9112</li>
+        </ul>
+      </section>
+
+      <section class="carte">
+        <h2>Upload et suppression</h2>
+        <ul>
+          <li><a href="/upload.html">Formulaire d'envoi</a> (multipart, 1 Mo max)</li>
+          <li><a href="/upload/">Fichiers envoyés</a></li>
+          <li>DELETE depuis le formulaire</li>
+        </ul>
+      </section>
+
+      <section class="carte">
+        <h2>Dynamique</h2>
+        <ul>
+          <li><a href="/session">Compteur de visites</a> (cookie <code>session_id</code>)</li>
+          <li><a href="/cgi-bin/hello.py?name=Ada">CGI Python avec query string</a></li>
+          <li><a href="/cgi-bin/form.py">Formulaire CGI (POST)</a></li>
+          <li><a href="/cgi-bin/hello.sh">CGI shell</a></li>
+          <li><a href="/cgi-bin/env.py">Variables CGI</a></li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <footer>Servi par localhost — serveur HTTP/1.1 écrit en Rust.</footer>
 </body>
 </html>

@@ -1,8 +1,19 @@
 <!DOCTYPE html>
 <html lang="fr">
-<head><meta charset="utf-8"><title>404</title></head>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>404 — Page introuvable</title>
+  <link rel="icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/style.css">
+</head>
 <body>
-  <h1>404 — Page introuvable</h1>
-  <p><a href="/">Retour à l'accueil</a></p>
+  <main class="erreur">
+    <p class="code">404</p>
+    <h1>Page introuvable</h1>
+    <p>Aucun fichier ne correspond à cette adresse.</p>
+    <p><a href="/">Retour à l'accueil</a></p>
+    <!-- Page personnalisée : error_page 404 dans config/default.conf -->
+  </main>
 </body>
 </html>

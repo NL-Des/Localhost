@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fonctionnement — localhost</title>
+  <link rel="icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <img src="/images/logo.svg" alt="">
+    <a class="nom" href="/">localhost</a>
+    <nav>
+      <a href="/pages/fonctionnement.html">Fonctionnement</a>
+      <a href="/pages/galerie.html">Galerie</a>
+      <a href="/upload.html">Upload</a>
+      <a href="/session">Session</a>
+      <a href="/cgi-bin/hello.py">CGI</a>
+    </nav>
+  </header>
+
+  <main>
+    <h1>Comment le serveur répond</h1>
+
+    <figure>
+      <img src="/images/boucle.png" alt="Schéma : accept, recv et parsing, routage, réponse, send, puis retour à recv en keep-alive" width="720" height="260">
+      <figcaption>Le trajet d'une requête dans la boucle d'événements.</figcaption>
+    </figure>
+
+    <p>Tous les descripteurs (sockets d'écoute, clients, pipes des scripts CGI) sont
+      enregistrés dans <strong>une seule</strong> instance <code>epoll</code>. La boucle
+      appelle <code>epoll_wait</code> avec un délai d'une seconde, puis traite chaque
+      descripteur prêt avec <strong>une seule</strong> opération :</p>
+
+    <pre><code>loop {
+    epoll_wait(1000 ms)
+    socket d'écoute prêt  -> un accept4()
+    client lisible        -> un recv(), on avance le parseur
+    client inscriptible   -> un send() d'un morceau de la réponse
+    pipe CGI prêt         -> un read() ou un write()
+    waitpid(WNOHANG) des scripts, timeouts des connexions
+}</code></pre>
+
+    <p>Aucun client ne peut bloquer les autres : une requête qui arrive en plusieurs
+      morceaux reste dans le tampon de sa connexion jusqu'au réveil suivant.</p>
+
+    <p><a href="/">Retour à l'accueil</a></p>
+  </main>
+</body>
+</html>

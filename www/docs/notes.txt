@@ -1,0 +1,4 @@
+Dossier de démonstration de l'autoindex.
+
+/docs/  -> route avec "autoindex on"  : listing HTML généré par le serveur.
+/prive/ -> même dossier, "autoindex off" et pas d'index : 403.

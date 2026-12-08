@@ -1,8 +1,23 @@
 <!DOCTYPE html>
 <html lang="fr">
-<head><meta charset="utf-8"><title>autre.local</title></head>
+<head>
+  <meta charset="utf-8">
+  <title>autre.local</title>
+  <style>
+    body { margin: 0; font: 16px/1.6 Georgia, serif; background: #1f2937; color: #f9fafb; }
+    main { max-width: 640px; margin: 4rem auto; padding: 0 1.5rem; }
+    h1 { color: #fbbf24; }
+    code { color: #fbbf24; }
+  </style>
+</head>
 <body>
-  <h1>autre.local</h1>
-  <p>Second serveur virtuel, sur le même port.</p>
+  <main>
+    <h1>autre.local</h1>
+    <p>Second serveur virtuel. Il partage le port 8080 avec <code>monsite.local</code>
+      et le serveur le choisit d'après l'en-tête <code>Host</code>. Il écoute seul sur 8082.</p>
+    <pre><code>curl --resolve autre.local:8080:127.0.0.1 http://autre.local:8080/
+curl -H "Host: autre.local" http://127.0.0.1:8080/
+curl http://127.0.0.1:8082/</code></pre>
+  </main>
 </body>
 </html>

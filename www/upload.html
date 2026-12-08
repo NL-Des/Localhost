@@ -2,25 +2,42 @@
 <html lang="fr">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Upload — localhost</title>
+  <link rel="icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <h1>Envoyer un fichier</h1>
-  <form action="/upload/" method="post" enctype="multipart/form-data">
-    <p><input type="file" name="file" multiple required></p>
-    <p><button type="submit">Envoyer (POST multipart)</button></p>
-  </form>
-  <p>Limite de la route <code>/upload</code> : 1 Mo (au-delà : 413).</p>
-  <p><a href="/upload/">Voir les fichiers envoyés</a></p>
+  <header>
+    <img src="/images/logo.svg" alt="">
+    <a class="nom" href="/">localhost</a>
+    <nav>
+      <a href="/pages/fonctionnement.html">Fonctionnement</a>
+      <a href="/pages/galerie.html">Galerie</a>
+      <a href="/upload.html">Upload</a>
+      <a href="/session">Session</a>
+      <a href="/cgi-bin/hello.py">CGI</a>
+    </nav>
+  </header>
 
-  <h2>Supprimer un fichier</h2>
-  <form id="delete">
-    <p>
-      <input type="text" name="name" placeholder="nom du fichier" required>
-      <button type="submit">Supprimer (DELETE)</button>
-    </p>
-  </form>
-  <p id="result"></p>
+  <main>
+    <h1>Envoyer un fichier</h1>
+    <form action="/upload/" method="post" enctype="multipart/form-data">
+      <p><input type="file" name="file" multiple required></p>
+      <p><button type="submit">Envoyer (POST multipart)</button></p>
+    </form>
+    <p>Limite de la route <code>/upload</code> : 1 Mo (au-delà : 413).</p>
+    <p><a href="/upload/">Voir les fichiers envoyés</a></p>
+
+    <h2>Supprimer un fichier</h2>
+    <form id="delete">
+      <p>
+        <input type="text" name="name" placeholder="nom du fichier" required>
+        <button type="submit">Supprimer (DELETE)</button>
+      </p>
+    </form>
+    <p id="result"></p>
+  </main>
 
   <script>
     // Un formulaire HTML ne sait envoyer que GET et POST : DELETE passe par fetch.

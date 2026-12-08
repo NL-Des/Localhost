@@ -1,0 +1,6 @@
+{
+  "serveur": "localhost",
+  "langage": "Rust",
+  "multiplexage": "epoll",
+  "methodes": ["GET", "POST", "DELETE"]
+}
