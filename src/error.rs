@@ -4,6 +4,7 @@ use std::fmt;
 use std::io;
 
 #[derive(Debug)]
+#[allow(dead_code)] // utilisé à partir de l'étape 4 (config)
 pub enum Error {
     /// Erreur système (appel libc, fichier…).
     Io(io::Error),

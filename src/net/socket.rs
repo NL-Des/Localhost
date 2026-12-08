@@ -1,4 +1,4 @@
-//! Wrappers sûrs autour de libc : socket/bind/listen/accept/recv/send/close, O_NONBLOCK.
+//! Wrappers sûrs autour de libc : socket/bind/listen/accept/recv/send, O_NONBLOCK.
 //!
 //! Chaque appel système `unsafe` est isolé dans une petite fonction qui renvoie
 //! `io::Result`. Les descripteurs sont rendus sous forme d'`OwnedFd` : ils sont
@@ -6,40 +6,22 @@
 //! les fuites de descripteurs.
 
 use std::io;
-use std::net::Ipv4Addr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::os::fd::{AsRawFd, OwnedFd};
 
-/// Convertit le retour d'un appel libc (`-1` = erreur) en `io::Result`.
-/// L'erreur est lue dans `errno` via `last_os_error`.
-fn cvt(ret: libc::c_int) -> io::Result<libc::c_int> {
-    if ret == -1 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(ret)
-    }
-}
+use super::{cvt, cvt_size, owned};
 
-/// Idem pour les appels qui renvoient un `ssize_t` (recv, send).
-fn cvt_size(ret: libc::ssize_t) -> io::Result<usize> {
-    if ret < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        // ret >= 0 : la conversion ne peut pas échouer.
-        Ok(ret.unsigned_abs())
-    }
-}
-
-/// Prend possession d'un descripteur fraîchement renvoyé par le noyau.
-fn owned(fd: libc::c_int) -> OwnedFd {
-    // SAFETY : `fd` vient d'être créé par socket/accept et n'appartient à personne d'autre.
-    unsafe { OwnedFd::from_raw_fd(fd) }
-}
-
-/// Crée un socket TCP d'écoute sur `ip:port` (socket + SO_REUSEADDR + bind + listen).
-pub fn listen_tcp(ip: Ipv4Addr, port: u16) -> io::Result<OwnedFd> {
+/// Crée un socket TCP d'écoute non bloquant sur `addr`
+/// (socket + SO_REUSEADDR + bind + listen).
+pub fn listen_tcp(addr: SocketAddrV4) -> io::Result<OwnedFd> {
+    // SOCK_NONBLOCK : `accept` renverra EAGAIN au lieu de bloquer la boucle.
     // SAFETY : appel système sans pointeur.
     let fd = owned(cvt(unsafe {
-        libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+        libc::socket(
+            libc::AF_INET,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
     })?);
 
     // SO_REUSEADDR : permet de relancer le serveur sans attendre la fin du TIME_WAIT.
@@ -56,19 +38,19 @@ pub fn listen_tcp(ip: Ipv4Addr, port: u16) -> io::Result<OwnedFd> {
     })?;
 
     // Adresse en ordre réseau (big-endian).
-    let addr = libc::sockaddr_in {
+    let sockaddr = libc::sockaddr_in {
         sin_family: libc::AF_INET as libc::sa_family_t,
-        sin_port: port.to_be(),
+        sin_port: addr.port().to_be(),
         sin_addr: libc::in_addr {
-            s_addr: u32::from(ip).to_be(),
+            s_addr: u32::from(*addr.ip()).to_be(),
         },
         sin_zero: [0; 8],
     };
-    // SAFETY : `addr` est un sockaddr_in valide, sa taille est passée exactement.
+    // SAFETY : `sockaddr` est un sockaddr_in valide, sa taille est passée exactement.
     cvt(unsafe {
         libc::bind(
             fd.as_raw_fd(),
-            (&raw const addr).cast(),
+            (&raw const sockaddr).cast(),
             size_of::<libc::sockaddr_in>() as libc::socklen_t,
         )
     })?;
@@ -78,18 +60,27 @@ pub fn listen_tcp(ip: Ipv4Addr, port: u16) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-/// Accepte un client sur un socket d'écoute.
-pub fn accept(listener: &OwnedFd) -> io::Result<OwnedFd> {
-    // SAFETY : on ne demande pas l'adresse du client (pointeurs nuls autorisés).
-    let fd = cvt(unsafe {
+/// Accepte **un** client sur un socket d'écoute. Le socket client est créé
+/// directement non bloquant (`accept4` + `SOCK_NONBLOCK`).
+/// Renvoie aussi l'adresse du client (utile pour les logs et `REMOTE_ADDR` en CGI).
+pub fn accept(listener: &OwnedFd) -> io::Result<(OwnedFd, SocketAddrV4)> {
+    // SAFETY : sockaddr_in est une struct C pour laquelle « tout à zéro » est valide.
+    let mut sockaddr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    // SAFETY : `sockaddr` et `len` sont valides en écriture, `len` contient la taille du tampon.
+    let fd = owned(cvt(unsafe {
         libc::accept4(
             listener.as_raw_fd(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            libc::SOCK_CLOEXEC,
+            (&raw mut sockaddr).cast(),
+            &raw mut len,
+            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
         )
-    })?;
-    Ok(owned(fd))
+    })?);
+    let peer = SocketAddrV4::new(
+        Ipv4Addr::from(u32::from_be(sockaddr.sin_addr.s_addr)),
+        u16::from_be(sockaddr.sin_port),
+    );
+    Ok((fd, peer))
 }
 
 /// Un seul `recv` dans `buf`. Renvoie le nombre d'octets lus ; 0 = le client a fermé.
