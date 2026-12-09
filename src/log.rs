@@ -1,10 +1,15 @@
+// Journalisation des accès et des erreurs du serveur. (Logs en anglais)
+
 use std::net::SocketAddrV4;
 
 macro_rules! info {
+    // Capture les arguments du terminal et les affiche dans la sortie standard.
+    // C'est $($arg:tt)* qui capture les arguments du terminal.
     ($($arg:tt)*) => { println!($($arg)*) };
 }
 
 macro_rules! error {
+    // De même ici, mais pour les erreurs.
     ($($arg:tt)*) => { eprintln!($($arg)*) };
 }
 

@@ -1,6 +1,6 @@
 # Préparation de l'audit
 
-Pour chaque question : la réponse à donner à l'oral et l'endroit du code à montrer. Les numéros de ligne correspondent à l'état du dépôt à l'étape 10.
+Pour chaque question : la réponse à donner à l'oral et l'endroit du code à montrer. Les numéros de ligne correspondent à l'état du dépôt après la refonte en modules (un dossier par responsabilité, voir la section « Architecture » du README).
 
 Avant l'audit :
 
@@ -21,7 +21,7 @@ Le schéma est sur la page `/pages/fonctionnement.html` du site de démonstratio
 À montrer :
 
 - la boucle : [event_loop/mod.rs:92](src/server/event_loop/mod.rs#L92) (`run`) ;
-- la machine à états d'une connexion : [connection/advance.rs:19](src/server/connection/advance.rs#L19) (`advance`). Les états sont `ReadingHeaders → ReadingBody → Processing → WaitingCgi → Writing`, puis retour à `ReadingHeaders` si la connexion est en keep-alive ;
+- la machine à états d'une connexion : [connection/advance.rs:19](src/server/connection/advance.rs#L19) (`advance`), qui délègue chaque état à `read_headers` ([connection/advance.rs:35](src/server/connection/advance.rs#L35)), `read_body` ([connection/advance.rs:107](src/server/connection/advance.rs#L107)) et `process` ([connection/advance.rs:136](src/server/connection/advance.rs#L136)). Les états ([connection/state.rs:5](src/server/connection/state.rs#L5)) sont `ReadingHeaders → (SendingContinue) → ReadingBody → Processing → (WaitingCgi) → Writing`, puis retour à `ReadingHeaders` si la connexion est en keep-alive. `SendingContinue` n'existe que si le client envoie `Expect: 100-continue`, et `WaitingCgi` que si la requête vise un script ;
 - le routage : [router/mod.rs:76](src/http/router/mod.rs#L76) (`check` : redirection → méthode → taille du corps).
 
 ## Q2 — Quelle fonction de multiplexage, et comment marche-t-elle ?
@@ -151,11 +151,11 @@ Démonstration :
 | Upload | multipart découpé en `&[u8]`, sans jamais passer par `String`, donc sans corrompre les binaires ([http/multipart/](src/http/multipart/), [handlers/upload/](src/handlers/upload/)). Vérification : `cmp` après téléchargement |
 | Chunked | Décodeur à états alimenté au fil des `recv` ([http/chunked/](src/http/chunked/)). Le CGI reçoit un corps déjà décodé et terminé par EOF |
 | Cookies et sessions | Identifiant de 128 bits tiré de `getrandom`, table `session_id → données`, expiration lors du balayage des timeouts ([session/](src/session/)). Démo : `/session` |
-| CGI | `pipe2` ×2, `fork`, puis dans l'enfant seulement `dup2`, `chdir` et `execve` ; tout est préparé avant le `fork` ([cgi/spawn.rs:13](src/cgi/spawn.rs#L13)). Les pipes passent dans le même epoll. `waitpid(WNOHANG)` à chaque tour évite les zombies ([event_loop/cgi.rs:108](src/server/event_loop/cgi.rs#L108)). Un script qui dépasse 10 s est tué (`SIGKILL`) et le client reçoit 504 |
+| CGI | `pipe2` ×2, `fork`, puis dans l'enfant seulement `dup2`, `chdir` et `execve` ; tout est préparé avant le `fork` ([cgi/spawn.rs:13](src/cgi/spawn.rs#L13)), et le code de l'enfant est isolé dans [cgi/child.rs:11](src/cgi/child.rs#L11). Les pipes passent dans le même epoll. `waitpid(WNOHANG)` à chaque tour évite les zombies ([event_loop/cgi.rs:108](src/server/event_loop/cgi.rs#L108)). Un script qui dépasse 10 s est tué (`SIGKILL`) et le client reçoit 504 |
 | Second CGI | `.sh` avec `/bin/sh` : `/cgi-bin/hello.sh` |
 | `SIGPIPE` | Ignoré au démarrage ([net/mod.rs:38](src/net/mod.rs#L38)), plus `MSG_NOSIGNAL` sur chaque `send` |
 | Timeouts | En-têtes non reçus en 10 s : 408. Keep-alive inactif 10 s : fermeture silencieuse. Les valeurs sont dans [connection/timeout.rs:9-15](src/server/connection/timeout.rs#L9-L15) |
-| Limites | En-têtes 8 Ko (431), 100 en-têtes, URI de 4096 octets (414), 768 connexions simultanées |
+| Limites | En-têtes 8 Ko (431), 100 en-têtes, URI de 4096 octets (414) : [request/mod.rs:22-26](src/http/request/mod.rs#L22-L26). 768 connexions simultanées : [event_loop/accept.rs:13](src/server/event_loop/accept.rs#L13) |
 | Pas de panic | Section `[lints.clippy]` de [Cargo.toml](Cargo.toml) : `unwrap_used`, `expect_used`, `panic` et `indexing_slicing` sont interdits. Les index passent par `get()`. Vérification : `cargo clippy` |
 | Disponibilité | `siege -b -t30S http://127.0.0.1:8080/` : objectif ≥ 99,5 %. Pendant le test, surveiller les fd et la RSS avec `watch` |
 | Fuites | `valgrind --leak-check=full ./target/debug/localhost`, quelques requêtes, puis `Ctrl+C` : l'arrêt propre libère tout, et le rapport doit indiquer « definitely lost: 0 bytes » |

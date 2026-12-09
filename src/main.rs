@@ -11,22 +11,22 @@ mod session;
 use error::Error;
 use server::event_loop::EventLoop;
 
-// FIchier des configurations par défaut.
+// Fichier des configurations serveur par défaut.
 const DEFAULT_CONFIG: &str = "config/default.conf";
 
 fn main() {
-    // Chargement du fichier des configurations.
+    // Prise en compte des configurations depuis la ligne de commande.
     let config_path = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| DEFAULT_CONFIG.to_string()); // Si fichier vide, valeur par défaut.
-    // Si il n'y a pas de fichier, fermeture.
+        .unwrap_or_else(|| DEFAULT_CONFIG.to_string()); // Si la commande est vide, valeur par défaut.
+    // Si il n'y a pas de lignes de commande, fermeture.
     if let Err(e) = run(&config_path) {
         eprintln!("localhost : {e}");
         std::process::exit(1);
     }
 }
 
-// Si fichier de configuration valide, lancement du serveur.
+// Si commande de configuration valide, lancement du serveur.
 fn run(config_path: &str) -> Result<(), Error> {
     let servers = config::load(config_path)?;
     println!(
