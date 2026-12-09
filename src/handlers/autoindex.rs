@@ -5,8 +5,8 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::http::{self, response::Response};
 use crate::http::status::Status;
+use crate::http::{self, response::Response};
 
 /// `url_path` se termine par `/` ; `dir` est le dossier correspondant sur le disque.
 pub fn listing(url_path: &str, dir: &Path) -> io::Result<Response> {
@@ -23,7 +23,7 @@ pub fn listing(url_path: &str, dir: &Path) -> io::Result<Response> {
     // Dossiers d'abord, puis ordre alphabétique.
     entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let title = html_escape(url_path);
+    let title = http::html_escape(url_path);
     let mut html = format!(
         "<!DOCTYPE html>\n<html lang=\"fr\">\n<head><meta charset=\"utf-8\">\
          <title>Index de {title}</title></head>\n<body>\n<h1>Index de {title}</h1>\n<hr>\n<ul>\n"
@@ -37,36 +37,10 @@ pub fn listing(url_path: &str, dir: &Path) -> io::Result<Response> {
             html,
             "<li><a href=\"{}{slash}\">{}{slash}</a></li>",
             http::percent_encode(name),
-            html_escape(name)
+            http::html_escape(name)
         );
     }
     html.push_str("</ul>\n<hr>\n</body>\n</html>\n");
 
     Ok(Response::new(Status::OK).body(html.into_bytes(), "text/html; charset=utf-8"))
-}
-
-pub fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn escaping() {
-        assert_eq!(html_escape("<a & \"b\">"), "&lt;a &amp; &quot;b&quot;&gt;");
-    }
 }

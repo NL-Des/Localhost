@@ -7,6 +7,7 @@ use super::error_page;
 use crate::http::request::Request;
 use crate::http::response::Response;
 use crate::http::status::Status;
+use crate::log;
 use crate::session::{self, Sessions};
 
 const VISITS: &str = "visits";
@@ -16,7 +17,7 @@ pub fn handle(request: &Request, sessions: &mut Sessions) -> Response {
         match sessions.get_or_create(request.header("cookie"), Instant::now()) {
             Ok(found) => found,
             Err(e) => {
-                eprintln!("session : {e}");
+                log::error!("session : {e}");
                 return error_page::response(Status::INTERNAL_SERVER_ERROR);
             }
         };

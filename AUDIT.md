@@ -20,9 +20,9 @@ Le schéma est sur la page `/pages/fonctionnement.html` du site de démonstratio
 
 À montrer :
 
-- la boucle : [event_loop.rs:112](src/server/event_loop.rs#L112) (`run`) ;
-- la machine à états d'une connexion : [connection.rs:255](src/server/connection.rs#L255) (`advance`). Les états sont `ReadingHeaders → ReadingBody → Processing → WaitingCgi → Writing`, puis retour à `ReadingHeaders` si la connexion est en keep-alive ;
-- le routage : [router.rs:104](src/http/router.rs#L104) (`check` : redirection → méthode → taille du corps).
+- la boucle : [event_loop/mod.rs:92](src/server/event_loop/mod.rs#L92) (`run`) ;
+- la machine à états d'une connexion : [connection/advance.rs:19](src/server/connection/advance.rs#L19) (`advance`). Les états sont `ReadingHeaders → ReadingBody → Processing → WaitingCgi → Writing`, puis retour à `ReadingHeaders` si la connexion est en keep-alive ;
+- le routage : [router/mod.rs:76](src/http/router/mod.rs#L76) (`check` : redirection → méthode → taille du corps).
 
 ## Q2 — Quelle fonction de multiplexage, et comment marche-t-elle ?
 
@@ -37,14 +37,14 @@ Le délai de 1 s permet de vérifier les timeouts même quand aucun client n'est
 
 ## Q3 — Un seul epoll pour lire et écrire ?
 
-Oui. Le serveur crée une seule instance `Epoll` ([event_loop.rs:71](src/server/event_loop.rs#L71)), et `run` ne contient qu'un seul appel `wait` ([event_loop.rs:120](src/server/event_loop.rs#L120)). L'intérêt lecture ou écriture est un drapeau par fd (`READ` = `EPOLLIN | EPOLLRDHUP`, `WRITE` = `EPOLLOUT`), pas une instance séparée.
+Oui. Le serveur crée une seule instance `Epoll` ([event_loop/mod.rs:53](src/server/event_loop/mod.rs#L53)), et `run` ne contient qu'un seul appel `wait` ([event_loop/mod.rs:100](src/server/event_loop/mod.rs#L100)). L'intérêt lecture ou écriture est un drapeau par fd (`READ` = `EPOLLIN | EPOLLRDHUP`, `WRITE` = `EPOLLOUT`), pas une instance séparée.
 
 ## Q4 — Pourquoi un seul epoll, et comment ?
 
-Il y a un seul point d'attente pour tout le serveur. Les sockets d'écoute, les clients et les pipes CGI sont tous dans la même instance. Le dispatch se fait selon la table qui connaît le fd ([event_loop.rs:205](src/server/event_loop.rs#L205)) :
+Il y a un seul point d'attente pour tout le serveur. Les sockets d'écoute, les clients et les pipes CGI sont tous dans la même instance. Le dispatch se fait selon la table qui connaît le fd ([event_loop/mod.rs:130](src/server/event_loop/mod.rs#L130)) :
 
 - `listeners` : un `accept` ;
-- `cgi_pipes` : lecture ou écriture vers un script ;
+- `cgis` ([cgi_table.rs](src/server/cgi_table.rs)) : lecture ou écriture vers un script ;
 - `connections` : un client.
 
 Ce modèle a trois avantages :
@@ -55,16 +55,16 @@ Ce modèle a trois avantages :
 
 Un `epoll` par port ou par client obligerait à attendre sur plusieurs instances à la fois, ce qui est impossible sans threads.
 
-L'intérêt est dynamique. `EPOLLOUT` n'est demandé que lorsqu'une réponse est prête ([connection.rs:158](src/server/connection.rs#L158) et `update_interest`, [event_loop.rs:431](src/server/event_loop.rs#L431)). Sinon, epoll réveillerait la boucle en permanence et le CPU monterait à 100 %.
+L'intérêt est dynamique. `EPOLLOUT` n'est demandé que lorsqu'une réponse est prête ([connection/mod.rs:96](src/server/connection/mod.rs#L96) et `update_interest`, [event_loop/lifecycle.rs:33](src/server/event_loop/lifecycle.rs#L33)). Sinon, epoll réveillerait la boucle en permanence et le CPU monterait à 100 %.
 
 ## Q5 — Une seule lecture ou écriture par client et par réveil ?
 
 Oui :
 
-- [connection.rs:169](src/server/connection.rs#L169) `on_readable` : **un** `recv` de 16 Ko au plus, puis le parseur avance sur ce qu'il a ;
-- [connection.rs:186](src/server/connection.rs#L186) `on_writable` : **un** `send` du reste de la réponse. Les gros fichiers sont lus par blocs de 64 Ko entre deux `EPOLLOUT` ;
-- [event_loop.rs:395](src/server/event_loop.rs#L395) `accept_one` : **un** `accept4` par réveil du listener ;
-- les pipes CGI : un `write` ou un `read` par événement ([event_loop.rs:274](src/server/event_loop.rs#L274)).
+- [connection/io.rs:15](src/server/connection/io.rs#L15) `on_readable` : **un** `recv` de 16 Ko au plus, puis le parseur avance sur ce qu'il a ;
+- [connection/io.rs:32](src/server/connection/io.rs#L32) `on_writable` : **un** `send` du reste de la réponse. Les gros fichiers sont lus par blocs de 64 Ko entre deux `EPOLLOUT` ;
+- [event_loop/accept.rs:21](src/server/event_loop/accept.rs#L21) `accept_one` : **un** `accept4` par réveil du listener ;
+- les pipes CGI : un `write` ou un `read` par événement ([event_loop/cgi.rs:47](src/server/event_loop/cgi.rs#L47)).
 
 Le code ne contient aucune boucle `while recv() > 0`. Une requête incomplète reste dans `read_buf` jusqu'au réveil suivant.
 
@@ -76,11 +76,11 @@ Les cas sont distingués :
 
 - `EAGAIN`, `EWOULDBLOCK` et `EINTR` ne sont pas des erreurs : on réessaie au prochain réveil (`net::is_transient`) ;
 - `recv` qui renvoie 0 signifie que le client a fermé ;
-- `EMFILE` ou `ENFILE` sur `accept` : les listeners sont mis en pause 100 ms, et le serveur ne plante pas ([event_loop.rs:403](src/server/event_loop.rs#L403)).
+- `EMFILE` ou `ENFILE` sur `accept` : les listeners sont mis en pause 100 ms, et le serveur ne plante pas ([event_loop/accept.rs:29](src/server/event_loop/accept.rs#L29)).
 
 ## Q7 — Un client est-il retiré en cas d'erreur ?
 
-Oui, toujours par `close_connection` ([event_loop.rs:450](src/server/event_loop.rs#L450)), le **seul** chemin de fermeture. Elle fait quatre choses :
+Oui, toujours par `close_connection` ([event_loop/lifecycle.rs:52](src/server/event_loop/lifecycle.rs#L52)), le **seul** chemin de fermeture. Elle fait quatre choses :
 
 1. `epoll_ctl(DEL)` ;
 2. elle tue le CGI associé et ferme ses pipes ;
@@ -102,7 +102,7 @@ Deux exceptions sont autorisées par le sujet :
 
 ## Q30 — Même port configuré plusieurs fois ?
 
-Le parseur détecte trois cas ([parser.rs:493](src/config/parser.rs#L493) `remove_conflicts`, [parser.rs:511](src/config/parser.rs#L511) `conflict`) :
+Le parseur détecte trois cas ([parser/listen.rs:44](src/config/parser/listen.rs#L44) `remove_conflicts`, [parser/listen.rs:62](src/config/parser/listen.rs#L62) `conflict`) :
 
 - le même port deux fois dans un bloc : erreur de validation, le bloc est ignoré ;
 - deux blocs sur le même `host:port` avec le même `server_name` : le second est ignoré ;
@@ -123,12 +123,12 @@ Le même `host:port` avec des `server_name` **différents** est autorisé : ce s
 
 ## Q31 — Pourquoi le serveur reste-t-il debout si une config échoue ?
 
-Le chargement a deux niveaux ([config/mod.rs:76](src/config/mod.rs#L76) `load`) :
+Le chargement a deux niveaux ([config/mod.rs:77](src/config/mod.rs#L77) `load`) :
 
 - **Erreur de syntaxe** (fichier absent, accolade manquante) : le fichier entier est illisible. Le serveur affiche un message avec le numéro de ligne et s'arrête avec le code 1.
 - **Erreur dans un bloc `server`** (port invalide, directive inconnue, conflit) : seul ce bloc est écarté (`server #2 ignoré : ...`), et les autres démarrent.
 
-Il en va de même au démarrage : un `bind` qui échoue (port déjà pris) est signalé, puis ignoré ([event_loop.rs:74-80](src/server/event_loop.rs#L74-L80)). Le serveur ne s'arrête que s'il ne reste aucun listener.
+Il en va de même au démarrage : un `bind` qui échoue (port déjà pris) est signalé, puis ignoré ([event_loop/mod.rs:56-62](src/server/event_loop/mod.rs#L56-L62)). Le serveur ne s'arrête que s'il ne reste aucun listener.
 
 Démonstration :
 
@@ -143,18 +143,18 @@ Démonstration :
 
 | Sujet | Réponse et code |
 | --- | --- |
-| Hôtes virtuels | Le serveur est choisi d'après l'en-tête `Host` sans le port ; sinon, c'est le premier déclaré. [router.rs:128](src/http/router.rs#L128). Test : `curl --resolve autre.local:8080:127.0.0.1 http://autre.local:8080/` |
-| Choix de la route | Le préfixe le plus long l'emporte, coupé sur une frontière de segment. [router.rs:149](src/http/router.rs#L149) et [router.rs:158](src/http/router.rs#L158) |
+| Hôtes virtuels | Le serveur est choisi d'après l'en-tête `Host` sans le port ; sinon, c'est le premier déclaré. [router/select.rs:8](src/http/router/select.rs#L8). Test : `curl --resolve autre.local:8080:127.0.0.1 http://autre.local:8080/` |
+| Choix de la route | Le préfixe le plus long l'emporte, coupé sur une frontière de segment. [router/select.rs:29](src/http/router/select.rs#L29) et [router/select.rs:38](src/http/router/select.rs#L38) |
 | Pages d'erreur personnalisées | `error_page` dans la config. Si le fichier manque, la page par défaut générée en mémoire est servie ([handlers/error_page.rs](src/handlers/error_page.rs)) |
 | Limite du corps | Un `Content-Length` trop grand reçoit 413 **sans lire le corps**. En chunked, 413 dès que le cumul dépasse la limite. Démo : route `/petit` (100 octets) |
 | Méthodes | Une méthode non autorisée reçoit 405 avec l'en-tête `Allow`. Une méthode inconnue reçoit 501 |
-| Upload | multipart découpé en `&[u8]`, sans jamais passer par `String`, donc sans corrompre les binaires ([http/multipart.rs](src/http/multipart.rs), [handlers/upload.rs](src/handlers/upload.rs)). Vérification : `cmp` après téléchargement |
-| Chunked | Décodeur à états alimenté au fil des `recv` ([http/chunked.rs](src/http/chunked.rs)). Le CGI reçoit un corps déjà décodé et terminé par EOF |
-| Cookies et sessions | Identifiant de 128 bits tiré de `getrandom`, table `session_id → données`, expiration lors du balayage des timeouts ([session.rs](src/session.rs)). Démo : `/session` |
-| CGI | `pipe2` ×2, `fork`, puis dans l'enfant seulement `dup2`, `chdir` et `execve` ; tout est préparé avant le `fork` ([cgi/mod.rs:220](src/cgi/mod.rs#L220)). Les pipes passent dans le même epoll. `waitpid(WNOHANG)` à chaque tour évite les zombies ([event_loop.rs:335](src/server/event_loop.rs#L335)). Un script qui dépasse 10 s est tué (`SIGKILL`) et le client reçoit 504 |
+| Upload | multipart découpé en `&[u8]`, sans jamais passer par `String`, donc sans corrompre les binaires ([http/multipart/](src/http/multipart/), [handlers/upload/](src/handlers/upload/)). Vérification : `cmp` après téléchargement |
+| Chunked | Décodeur à états alimenté au fil des `recv` ([http/chunked/](src/http/chunked/)). Le CGI reçoit un corps déjà décodé et terminé par EOF |
+| Cookies et sessions | Identifiant de 128 bits tiré de `getrandom`, table `session_id → données`, expiration lors du balayage des timeouts ([session/](src/session/)). Démo : `/session` |
+| CGI | `pipe2` ×2, `fork`, puis dans l'enfant seulement `dup2`, `chdir` et `execve` ; tout est préparé avant le `fork` ([cgi/spawn.rs:13](src/cgi/spawn.rs#L13)). Les pipes passent dans le même epoll. `waitpid(WNOHANG)` à chaque tour évite les zombies ([event_loop/cgi.rs:108](src/server/event_loop/cgi.rs#L108)). Un script qui dépasse 10 s est tué (`SIGKILL`) et le client reçoit 504 |
 | Second CGI | `.sh` avec `/bin/sh` : `/cgi-bin/hello.sh` |
 | `SIGPIPE` | Ignoré au démarrage ([net/mod.rs:38](src/net/mod.rs#L38)), plus `MSG_NOSIGNAL` sur chaque `send` |
-| Timeouts | En-têtes non reçus en 10 s : 408. Keep-alive inactif 10 s : fermeture silencieuse. Les valeurs sont dans [connection.rs:64-70](src/server/connection.rs#L64-L70) |
+| Timeouts | En-têtes non reçus en 10 s : 408. Keep-alive inactif 10 s : fermeture silencieuse. Les valeurs sont dans [connection/timeout.rs:9-15](src/server/connection/timeout.rs#L9-L15) |
 | Limites | En-têtes 8 Ko (431), 100 en-têtes, URI de 4096 octets (414), 768 connexions simultanées |
 | Pas de panic | Section `[lints.clippy]` de [Cargo.toml](Cargo.toml) : `unwrap_used`, `expect_used`, `panic` et `indexing_slicing` sont interdits. Les index passent par `get()`. Vérification : `cargo clippy` |
 | Disponibilité | `siege -b -t30S http://127.0.0.1:8080/` : objectif ≥ 99,5 %. Pendant le test, surveiller les fd et la RSS avec `watch` |

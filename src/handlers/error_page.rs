@@ -10,6 +10,7 @@ use crate::http::mime;
 use crate::http::request::Method;
 use crate::http::response::{Response, SERVER_NAME};
 use crate::http::status::Status;
+use crate::log;
 
 pub fn response(status: Status) -> Response {
     let (code, reason) = (status.code(), status.reason());
@@ -41,7 +42,7 @@ pub fn customize(response: Response, pages: &HashMap<u16, PathBuf>) -> Response 
     match fs::read(path) {
         Ok(bytes) => response.body(bytes, mime::from_path(path)),
         Err(e) => {
-            eprintln!(
+            log::error!(
                 "page d'erreur {} : {e} (page par défaut servie)",
                 path.display()
             );

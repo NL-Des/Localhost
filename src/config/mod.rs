@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use crate::error::Error;
 use crate::http::request::Method;
 use crate::http::status::Status;
+use crate::log;
 
 /// `client_body_size` par défaut : 1 Mo.
 pub const DEFAULT_BODY_SIZE: usize = 1024 * 1024;
@@ -83,7 +84,7 @@ pub fn load(path: &str) -> Result<Vec<ServerConfig>, Error> {
         fs::read_to_string(path).map_err(|e| error(0, format!("lecture impossible : {e}")))?;
     let parsed = parser::parse(&text).map_err(|d| error(d.line, d.msg))?;
     for warning in parsed.warnings {
-        eprintln!("{}", error(warning.line, warning.msg));
+        log::error!("{}", error(warning.line, warning.msg));
     }
     if parsed.servers.is_empty() {
         let msg = if parsed.blocks == 0 {

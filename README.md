@@ -294,18 +294,24 @@ Un module par responsabilité garde le code lisible. Les appels `unsafe` à `lib
 ```
 src/
 ├── main.rs          // lit la config, ignore SIGPIPE, lance la boucle
-├── config/          // lexer + parseur du fichier de configuration, validation
+├── error.rs         // type d'erreur commun (E/S, configuration)
+├── log.rs           // journal : démarrage sur stdout, accès et erreurs sur stderr
+├── config/          // lexer + parseur (parser/) du fichier de configuration, validation
 ├── net/             // wrappers sûrs autour de libc : socket, epoll, signaux
-├── server/          // boucle d'événements, table fd -> Connection, timeouts
+├── server/
+│   ├── event_loop/  // boucle epoll : accept, dispatch, CGI, timeouts, fermeture
+│   ├── connection/  // machine à états d'un client : lecture, avancement, réponse
+│   ├── cgi_table.rs // tables des scripts CGI en cours et de leurs pipes
+│   └── timeout.rs   // cadence du balayage des timeouts
 ├── http/
-│   ├── request.rs   // parsing incrémental (ligne, en-têtes, corps)
-│   ├── chunked.rs   // décodeur Transfer-Encoding: chunked
-│   ├── multipart.rs // découpage multipart/form-data
-│   ├── response.rs  // construction des réponses
-│   └── router.rs    // choix du serveur et de la route, méthodes, redirections
-├── handlers/        // fichiers statiques, autoindex, upload, delete, erreurs, session
-├── cgi/             // fork/execve/pipes, analyse de la sortie du script
-└── session.rs       // table session_id -> données
+│   ├── request/     // parsing incrémental (ligne, en-têtes, URI, corps)
+│   ├── chunked/     // décodeur Transfer-Encoding: chunked
+│   ├── multipart/   // découpage multipart/form-data
+│   ├── response/    // construction et sérialisation des réponses
+│   └── router/      // choix du serveur et de la route, méthodes, redirections
+├── handlers/        // fichiers statiques, autoindex, upload/, delete, erreurs, session
+├── cgi/             // préparation, fork/execve/pipes, analyse de la sortie du script
+└── session/         // table session_id -> données, cookies
 www/                 // site de démonstration
 cgi-bin/             // scripts CGI d'exemple
 config/              // default.conf + configurations invalides
